@@ -436,7 +436,7 @@ class MonteCarloLCA(bw.LCA):
         # if the exchange list has already been generated, return it
         if hasattr(self, "exchange_list"):
             return self.exchange_list
-
+        
         # Get all activities in the technosphere matrix
         self.load_lci_data()
 
@@ -460,34 +460,65 @@ class MonteCarloLCA(bw.LCA):
         self.exchange_list = exchange_list
 
         return exchange_list
-
-    def set_default_uncertainty(self, foreground_only=False):
+    
+    def set_default_uncertainty(self, default_type, foreground_only=False):
         """
-        Add default uniform uncertainty (±10%) to technosphere exchanges missing uncertainty.
+        Add default uncertainty to exchanges missing uncertainty information.
+        
+        Parameters
+        ----------
+            default_type : str
+                Type of default uncertainty to add. 
+                Options are 'uniform' (±10%) or 'lognormal' (lognormal corresponding to Pedigree (5,5,5,5,5)). 
+            foreground_only : bool, optional
+                Whether to consider only foreground exchanges. Default is False.
         """
-
+        
+        print('Getting exchange list...')
+        start_time = time.time()
         exchange_list = self.get_exchange_list(foreground_only=foreground_only)
-
-        # Add default uniform uncertainty (±10%) to exchanges missing uncertainty
+        print(f'Got exchange list in {time.time() - start_time:.2f} seconds.')
+        
+        print(f'Total number of technosphere exchanges: {len(exchange_list)}. Setting default uncertainty where missing...')
+        start_time = time.time()
         for exc in exchange_list:
             data = exc._data
-
-            if "uncertainty type" not in data or data["uncertainty type"] in [0, 1]:
-                amt = data.get("amount", 0)
-
-                if abs(amt) > 0:
-                    default_uncertainty = {
-                        "minimum": 0.9 * amt,
-                        "maximum": 1.1 * amt,
-                    }
+            
+            # Check if uncertainty type is missing or set to 0 (undefined) or 1 (no uncertainty)
+            if data.get('uncertainty type', 0) in (0, 1):
+                amt = data.get('amount', 0)
+                
+                if default_type == 'uniform':
+                    
+                    exc._data['uncertainty type'] = 4 # corresponds to uniform distribution in stats_arrays
+                    
+                    # Calculate bounds as ±10% of the absolute amount
+                    lower_bound = 0.9 * abs(amt)
+                    upper_bound = 1.1 * abs(amt)
+                    
+                    if amt > 0:
+                        exc._data['minimum'] = lower_bound
+                        exc._data['maximum'] = upper_bound
+                    elif amt < 0:
+                        # for negative amounts, invert the bounds
+                        exc._data['minimum'] = -upper_bound
+                        exc._data['maximum'] = -lower_bound
+                    elif amt == 0:
+                        exc._data['minimum'] = 0
+                        exc._data['maximum'] = 0.1
+                    else:
+                        raise ValueError("Amount is not a valid number.")
+                    
+                elif default_type == 'lognormal':
+                    exc._data['uncertainty type'] = 2 # corresponds to lognormal in stats_arrays
+                    
+                    exc._data['loc'] = np.log(abs(amt)) if amt != 0 else 0
+                    exc._data['scale'] = 0.5952127450215152  # corresponds to Pedigree (5,5,5,5,5)
+                
                 else:
-                    default_uncertainty = {"minimum": -0.1, "maximum": 0.1}
-
-                exc._data["uncertainty type"] = (
-                    4  # corresponds to uniform distribution in stats_arrays
-                )
-                exc._data["minimum"] = default_uncertainty["minimum"]
-                exc._data["maximum"] = default_uncertainty["maximum"]
+                    raise ValueError("Invalid default_type. Choose either 'uniform' or 'lognormal'. You provided: {default_type}")
+                
+                # Save the updated exchange data
                 exc.save()
 
     def exchange_list_to_excel(
