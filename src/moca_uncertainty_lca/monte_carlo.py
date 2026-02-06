@@ -16,6 +16,7 @@ import time
 
 # import multiprocessing libraries and a library to make progress bars (tqdm)
 from stats_arrays import MCRandomNumberGenerator
+from stats_arrays.uncertainty_choices import uncertainty_choices
 import tqdm
 from multiprocessing import Pool, cpu_count, Manager
 
@@ -205,7 +206,68 @@ class MonteCarloLCA(bw.LCA):
 
         # build the demand array
         self.build_demand_array()
+        
+    def validate_input_parameters(self):
+                
+        def validate(params_to_check) -> None:
+            """Verify that all uncertainty types are allowed, and parameter validate using distribution class methods"""
+            ids = set(np.unique(params_to_check["uncertainty_type"]))
+            extra_ids = ids.difference(set([x.id for x in uncertainty_choices]))
+            if extra_ids:
+                raise ValueError(
+                    "Uncertainty type id(s) {} are not valid".format(extra_ids)
+                )
 
+            for uncertainty_type in uncertainty_choices:
+                mask = params_to_check["uncertainty_type"] == uncertainty_type.id
+                if mask.sum():
+                    
+                    invalid_mask = (params_to_check[mask]["minimum"] >= params_to_check[mask]["maximum"])
+                    count_invalid = invalid_mask.sum()
+                    
+                    if count_invalid:
+
+                        # Create detailed error message
+                        error_msg = (
+                            f"Validation failed for uncertainty type {uncertainty_type.__name__}\n"
+                            f"Number of failing parameters: {count_invalid}\n\n"
+                            f"The first 20 failing parameters are:\n"
+                        )
+                        
+                        # Get the failing parameters
+                        failing_params = params_to_check[mask][invalid_mask]
+                        
+                        # Add details of each failing parameter to the error message
+                        for param in failing_params[:20]:  # Limit to first 20 for readability
+                            error_msg += (
+                                f"  - amount={float(param['amount']):.4e}, "
+                                f"loc={float(param['loc']):.4e}, "
+                                f"scale={float(param['scale']):.4e}, "
+                                f"min={float(param['minimum']):.4e}, "
+                                f"max={float(param['maximum']):.4e}, "
+                                f"\n"
+                            )
+                        
+                        raise ValueError(error_msg)
+                    
+        # make sure that the parameters to check are loaded, if not load them
+        if not hasattr(self, 'tech_params') or not hasattr(self, 'bio_params'):
+            self.load_lci_data()
+            
+        # validate the parameters for technosphere and biosphere
+        validate(self.tech_params)
+        validate(self.bio_params)
+        
+        print("Biosphere and technosphere parameters have been validated successfully.")
+        
+        # validate the characterization factors for each LCIA method
+        for method in self.lcia_methods:
+            self.switch_method(method)
+            self.load_lcia_data()
+            validate(self.cf_params)
+              
+        print("Characterisation factors have been validated successfully.")
+        
     def mc_lci_calculation(self, slice_index):
         """
         Function to perform the LCI for one Monte Carlo iteration. This includes rebuilding the technosphere and biosphere matrices with random values.
