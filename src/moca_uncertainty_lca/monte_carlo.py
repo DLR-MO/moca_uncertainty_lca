@@ -668,10 +668,30 @@ class MonteCarloLCA(bw.LCA):
                 
                 # Save the updated exchange data
                 exc.save()
-
-    def exchange_list_to_excel(
-        self, filename=None, identifier="name", folder_path=None, foreground_only=False
-    ):
+        print(f'Set default uncertainty in {time.time() - start_time:.2f} seconds.')
+    
+    def delete_all_uncertainty_data(self):
+        """Delete all uncertainty information from all exchanges."""
+        
+        # Get user confirmation with input validation
+        response = input("This will delete all uncertainty information from all exchanges. Are you sure you want to proceed? (y/N): ").strip().lower()
+        
+        if response not in ('y', 'yes'):
+            print("Operation cancelled.")
+            return
+        
+        print('Deleting all uncertainty information from all exchanges...')
+        
+        exchange_list = self.get_exchange_list()
+        for exc in exchange_list:
+            data = exc._data
+            
+            for key in ['uncertainty type', 'minimum', 'maximum', 'loc', 'scale', 'shape', 'pedigree']:
+                if key in data:
+                    del data[key]
+            exc.save()
+        
+    def exchange_list_to_excel(self, filename=None, identifier='name', folder_path=None, foreground_only=False):
         """
         Save technosphere exchanges to an Excel file.
 
