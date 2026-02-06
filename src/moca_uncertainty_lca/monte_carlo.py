@@ -7,6 +7,7 @@ import brightway2 as bw
 
 # import standard python libraries
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import json
 import os
@@ -32,6 +33,66 @@ def silence_logger(logger_name, level=logging.WARNING):
         yield
     finally:
         logger.setLevel(old_level)
+        
+class MocaMCRandomNumberGenerator(MCRandomNumberGenerator):
+    def generate(self, samples: int = 1) -> npt.NDArray:
+        """Generate random samples.
+
+        If ``samples`` is one, return a one-dimensional array. Otherwise returns a ``num_parameters, samples`` array.
+        """
+        
+        # Enforce sign constraints on bounds before generating samples
+        self._enforce_sign_constraints_on_bounds()
+        
+        if samples == 1:
+            self.random_data = np.zeros(self.length)
+        else:
+            self.random_data = np.zeros((self.length, samples))
+
+        offset = 0
+        for uncertainty_type in self.choices:
+            numparams = self.positions[uncertainty_type]
+            if not numparams:
+                continue
+            random_data = uncertainty_type.bounded_random_variables(
+                self.params[offset : numparams + offset],
+                samples,
+                self.random,
+                self.maximum_iterations,
+            )
+            if samples == 1:
+                if len(random_data.shape) == 2:
+                    random_data = random_data[:, 0]  # Restore to 1-d
+                self.random_data[offset : numparams + offset] = random_data
+            else:
+                self.random_data[offset : numparams + offset, :] = random_data
+            offset += numparams
+
+        self.random_data = self.random_data[self.reverse_ordering]
+        return self.random_data
+    
+    def _enforce_sign_constraints_on_bounds(self):
+        """
+        Enforce sign constraints on parameter bounds based on the 'negative' flag.
+        Only modifies bounds when necessary (i.e., when bounds are missing or violate sign constraint).
+        This is computationally efficient as it avoids unnecessary operations for the majority of parameters.
+        """
+        
+        for param in self.params:
+            
+            # Case 1: Negative parameter - maximum should be <= 0
+            if param['negative']:
+                maximum = param['maximum']
+                # Only modify if maximum is missing (NaN) or positive
+                if np.isnan(maximum) or maximum > 0:
+                    param['maximum'] = 0.0
+            
+            # Case 2: Positive parameter - minimum should be >= 0
+            else:
+                minimum = param['minimum']
+                # Only modify if minimum is missing (NaN) or negative
+                if np.isnan(minimum) or minimum < 0:
+                    param['minimum'] = 0.0
 
 
 class MonteCarloLCA(bw.LCA):
@@ -135,8 +196,10 @@ class MonteCarloLCA(bw.LCA):
         self.load_lci_data()
 
         # generate random numbers for technosphere and biosphere matrices
-        self.tech_rng = MCRandomNumberGenerator(self.tech_params, seed=self.seed)
-        self.bio_rng = MCRandomNumberGenerator(self.bio_params, seed=self.seed)
+        self.tech_rng = MocaMCRandomNumberGenerator(self.tech_params, seed=self.seed, maximum_iterations=iterations)
+        self.bio_rng = MocaMCRandomNumberGenerator(self.bio_params, seed=self.seed, maximum_iterations=iterations)
+        
+        # generate all random numbers at once for efficiency
         self.random_tech = self.tech_rng.generate(iterations)
         self.random_bio = self.bio_rng.generate(iterations)
 
