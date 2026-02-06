@@ -759,10 +759,10 @@ class MonteCarloLCA(bw.LCA):
 
         Which databases count as background is set with 'background_databases' at initialisation.
         """
-
-        if not hasattr(self, "tech_params"):
-            self.load_lci_data()  # This will populate tech_params
-
+        
+        # make sure that the tech_params are loaded and(!) up to date
+        self.load_lci_data()
+        
         # Uncertainty type mapping based on stats_arrays documentation
         uncertainty_dictionary = {
             0: "Undefined",
