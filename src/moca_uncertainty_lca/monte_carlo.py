@@ -11,6 +11,7 @@ import numpy.typing as npt
 import pandas as pd
 import json
 import os
+import re
 import sys
 import time
 
@@ -859,6 +860,161 @@ class MonteCarloLCA(bw.LCA):
         print_summary("All technosphere exchanges", technosphere_exchanges)
         print_summary("Foreground exchanges", technosphere_exchanges[is_foreground])
         print_summary("Background exchanges", technosphere_exchanges[~is_foreground])
+
+    def plot_parameter_distributions(
+        self, iterations=1000, folder_path=None, include_biosphere=True, bins=50
+    ):
+        """
+        Sample every foreground parameter that has uncertainty information and save one image per parameter,
+        showing a histogram of the samples together with the intended (theoretical) distribution,
+        the deterministic amount and the bounds. The title of each image names the exchange, the database it lives in
+        (i.e. the database of its output activity), the exchange type and the distribution.
+
+        The samples are drawn with the same random number generator as the Monte Carlo simulation. Which databases count as background is set with 'background_databases' at initialisation.
+        Invalid input data cannot be sampled and raises an error; use 'validate_input_parameters()' to find it.
+
+        Parameters
+        ----------
+            iterations : int, optional
+                Number of samples to draw per parameter. Default is 1000.
+            folder_path : str, optional
+                Path to the folder where the images are saved, in one subfolder per database.
+                Default is None, which results in 'results/parameter_distributions' in the current working directory.
+            include_biosphere : bool, optional
+                Whether to also plot the biosphere parameters of the foreground activities. Default is True.
+            bins : int, optional
+                Number of bins of the histograms. Default is 50.
+        """
+
+        # imported here so that importing the package stays fast (both are installed with brightway2)
+        from matplotlib.figure import Figure
+        from scipy import stats
+
+        assert iterations >= 2, "'iterations' must be at least 2."
+
+        # make sure that the parameters are loaded and up to date
+        self.load_lci_data()
+
+        if folder_path is None:
+            folder_path = os.path.join(os.getcwd(), "results", "parameter_distributions")
+        os.makedirs(folder_path, exist_ok=True)
+
+        distribution_names = {d.id: d.description for d in uncertainty_choices}
+        exchange_types = {0: "production", 1: "technosphere", 2: "biosphere", 3: "substitution"}
+
+        # reverse lookups: matrix index -> activity, product or biosphere flow key
+        reverse_activity_dict = {v: k for k, v in self.activity_dict.items()}
+        reverse_product_dict = {v: k for k, v in self.product_dict.items()}
+        reverse_biosphere_dict = {v: k for k, v in self.biosphere_dict.items()}
+
+        names = {}
+
+        def get_name(key):
+            # cached, because the same activities and flows appear in many exchanges
+            if key not in names:
+                try:
+                    names[key] = bw.get_activity(key)["name"]
+                except Exception:
+                    names[key] = str(key)
+            return names[key]
+
+        def theoretical_pdf(param, xs):
+            # probability density of the intended distribution (before bounds are applied), None if not available
+            uncertainty_type = int(param["uncertainty_type"])
+            minimum, maximum = param["minimum"], param["maximum"]
+            if uncertainty_type == 2:  # lognormal; negative amounts are sampled as -lognormal
+                sign = -1 if param["negative"] else 1
+                return stats.lognorm.pdf(sign * xs, s=param["scale"], scale=np.exp(param["loc"]))
+            if uncertainty_type == 3:  # normal
+                return stats.norm.pdf(xs, loc=param["loc"], scale=param["scale"])
+            if np.isnan(minimum) or np.isnan(maximum) or maximum <= minimum:
+                return None
+            if uncertainty_type == 4:  # uniform
+                return stats.uniform.pdf(xs, loc=minimum, scale=maximum - minimum)
+            if uncertainty_type == 5:  # triangular, the mode is stored in 'loc'
+                mode = param["loc"] if not np.isnan(param["loc"]) else param["amount"]
+                c = (mode - minimum) / (maximum - minimum)
+                return stats.triang.pdf(xs, c, loc=minimum, scale=maximum - minimum)
+            return None
+
+        matrices = [("technosphere", self.tech_params, reverse_product_dict)]
+        if include_biosphere:
+            matrices.append(("biosphere", self.bio_params, reverse_biosphere_dict))
+
+        n_images = 0
+        for matrix_name, params, reverse_input_dict in matrices:
+
+            # only foreground parameters with uncertainty information (types 0 and 1 have none)
+            has_uncertainty = ~np.isin(params["uncertainty_type"], [0, 1])
+            selected = params[self._foreground_mask(params) & has_uncertainty].copy()
+            if len(selected) == 0:
+                continue
+
+            # sample with the same random number generator as the Monte Carlo simulation
+            # (invalid input data raises an error here; use 'validate_input_parameters()' to find it)
+            rng = MocaMCRandomNumberGenerator(selected.copy(), seed=self.seed)
+            all_samples = rng.generate(iterations)
+
+            for i, (param, samples) in enumerate(
+                tqdm.tqdm(
+                    zip(selected, all_samples),
+                    total=len(selected),
+                    desc=f"Plotting {matrix_name} parameters",
+                )
+            ):
+                input_key = reverse_input_dict.get(int(param["row"]))
+                output_key = reverse_activity_dict.get(int(param["col"]))
+                input_name, output_name = get_name(input_key), get_name(output_key)
+                amount = float(param["amount"])
+                distribution = distribution_names.get(int(param["uncertainty_type"]), "Unknown")
+
+                # plot histogram, theoretical distribution, amount and bounds
+                fig = Figure(figsize=(10, 5))
+                ax = fig.subplots()
+                ax.hist(samples, bins=bins, density=True, alpha=0.6, edgecolor="black", label=f"{iterations} samples")
+
+                # x range covers samples, amount and input bounds, so that cut-off parts of the distribution are visible
+                finite_bounds = [b for b in (param["minimum"], param["maximum"]) if np.isfinite(b)]
+                xs = np.linspace(
+                    min([samples.min(), amount] + finite_bounds),
+                    max([samples.max(), amount] + finite_bounds),
+                    500,
+                )
+                pdf = theoretical_pdf(param, xs)
+                if pdf is not None and np.all(np.isfinite(pdf)):
+                    ax.plot(xs, pdf, "r-", lw=2, label=f"Intended distribution ({distribution})")
+
+                ax.axvline(amount, color="b", linestyle="-", label=f"Amount: {amount:.3g}")
+                if not np.isnan(param["minimum"]):
+                    ax.axvline(param["minimum"], color="k", linestyle="--", label=f"Minimum: {param['minimum']:.3g}")
+                if not np.isnan(param["maximum"]):
+                    ax.axvline(param["maximum"], color="k", linestyle=":", label=f"Maximum: {param['maximum']:.3g}")
+
+                # the exchange lives in the database of its output (consuming) activity
+                database = output_key[0] if output_key is not None else "unknown"
+                exchange_type = exchange_types.get(int(param["type"]), "unknown")
+                ax.set_title(
+                    f"{input_name[:70]} → {output_name[:70]}\n"
+                    f"Database: {database}  |  {exchange_type} exchange, {distribution}",
+                    fontsize=10,
+                )
+                ax.set_xlabel("Value")
+                ax.set_ylabel("Probability density")
+                ax.grid(True, alpha=0.3)
+                ax.legend(fontsize=8)
+                fig.tight_layout()
+
+                filename = f"{matrix_name}_{i:04d}_{re.sub(r'[^0-9A-Za-z]+', '_', input_name).strip('_')[:60]}.png"
+                # one subfolder per database (characters that are not allowed in folder names are replaced)
+                database_folder = os.path.join(folder_path, re.sub(r'[<>:"/\\|?*]+', "_", database).strip(" ."))
+                os.makedirs(database_folder, exist_ok=True)
+                fig.savefig(os.path.join(database_folder, filename), dpi=120)
+                n_images += 1
+
+        if n_images == 0:
+            print("No foreground parameters with uncertainty information found, nothing to plot.")
+        else:
+            print(f"Saved {n_images} images to {folder_path} (one subfolder per database)")
 
     def print_stats(self, impcats=None):
         statistics = calculate_statistics(
