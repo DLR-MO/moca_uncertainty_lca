@@ -44,6 +44,7 @@ class MonteCarloLCA(bw.LCA):
         iterations=None,
         run_parallel=True,
         num_cores=None,
+        background_databases=None,
     ):
         """
         Initialize the MonteCarloLCA class.
@@ -62,6 +63,9 @@ class MonteCarloLCA(bw.LCA):
                 Whether to run the Monte Carlo simulation in parallel. Default is True.
             num_cores : int, optional
                 Number of CPU cores to use for parallel processing. Default is None, which results in the use of all available cores up to a maximum of 60.
+            background_databases : str or list of str, optional
+                Name(s) of the databases that count as background. All other databases count as foreground.
+                Default is None, which treats every database with 'ecoinvent' in its name as background.
         """
 
         # initialize the parent LCA class
@@ -81,6 +85,21 @@ class MonteCarloLCA(bw.LCA):
         self.num_cores = (
             min(num_cores, max_cores) if num_cores is not None else max_cores
         )
+
+        # databases that count as background (None = every database with 'ecoinvent' in its name)
+        if isinstance(background_databases, str):
+            background_databases = [background_databases]
+        if background_databases is not None:
+            unknown_databases = [
+                db for db in background_databases if db not in bw.databases
+            ]
+            if unknown_databases:
+                raise ValueError(
+                    f"Background database(s) {unknown_databases} not found in project '{self.brightway_project}'. "
+                    f"Available databases: {list(bw.databases)}"
+                )
+            background_databases = set(background_databases)
+        self.background_databases = background_databases
 
         if lcia_methods is None:
             assert (
@@ -433,8 +452,11 @@ class MonteCarloLCA(bw.LCA):
                 List of technosphere exchanges present in the LCA.
         """
 
-        # if the exchange list has already been generated, return it
-        if hasattr(self, "exchange_list"):
+        # if the exchange list has already been generated with the same foreground_only setting, return it
+        if (
+            hasattr(self, "exchange_list")
+            and getattr(self, "exchange_list_foreground_only", None) == foreground_only
+        ):
             return self.exchange_list
         
         # Get all activities in the technosphere matrix
@@ -453,11 +475,12 @@ class MonteCarloLCA(bw.LCA):
             exc
             for act in all_activities
             for exc in act.technosphere()
-            if not (foreground_only and "ecoinvent" in act.key[0].lower())
+            if not (foreground_only and self._is_background_database(act.key[0]))
         ]
 
-        # cache the exchange list for future use
+        # cache the exchange list and the setting it was built with for future use
         self.exchange_list = exchange_list
+        self.exchange_list_foreground_only = foreground_only
 
         return exchange_list
     
@@ -569,10 +592,47 @@ class MonteCarloLCA(bw.LCA):
             f"Exported {len(df)} exchanges to {filename} in {time.time() - start_time:.2f} seconds."
         )
 
+    def _is_background_database(self, database):
+        """
+        Whether a database counts as background. If 'background_databases' was given at initialisation,
+        only those databases count as background. Otherwise, every database with 'ecoinvent' in its name does.
+        """
+
+        # getattr so that objects created without __init__ (e.g. older pickles) fall back to the default
+        background_databases = getattr(self, "background_databases", None)
+        if background_databases is None:
+            return "ecoinvent" in database.lower()
+        return database in background_databases
+
+    def _background_description(self):
+        """Human-readable description of which databases count as background."""
+
+        background_databases = getattr(self, "background_databases", None)
+        if background_databases is None:
+            return "all databases with 'ecoinvent' in their name (default)"
+        return ", ".join(sorted(background_databases))
+
+    def _foreground_mask(self, params):
+        """
+        Boolean mask that is True for every parameter whose consuming activity (column)
+        belongs to a foreground database, i.e. any database that is not a background database.
+        Uses the same foreground definition as 'get_exchange_list()'.
+        """
+
+        # lookup table: column index -> True if the activity is in a foreground database
+        is_foreground_col = np.zeros(len(self.activity_dict), dtype=bool)
+        for (database, _code), col in self.activity_dict.items():
+            is_foreground_col[col] = not self._is_background_database(database)
+
+        return is_foreground_col[params["col"]]
+
     def print_uncertainty_info(self):
         """
-        Print summary statistics about uncertainty information in the exchanges of this LCA.
+        Print summary statistics about uncertainty information in the technosphere exchanges of this LCA,
+        for all exchanges and separately for foreground and background exchanges.
         Uses the underlying Brightway tech_params data structure for efficient access.
+
+        Which databases count as background is set with 'background_databases' at initialisation.
         """
 
         if not hasattr(self, "tech_params"):
@@ -604,112 +664,56 @@ class MonteCarloLCA(bw.LCA):
         }
 
         # find all technosphere exchanges in the tech_params list
-        technosphere_exchanges = [
-            param
-            for param in self.tech_params
-            if type_dictionary.get(param["type"], "other") == "technosphere"
-        ]
-
-        # Get total number of exchanges
-        total = len(technosphere_exchanges)
-
-        # Count uncertainty types
-        type_counts = {}
-        for param in technosphere_exchanges:
-            uncertainty_type = param["uncertainty_type"]
-            type_counts[uncertainty_type] = type_counts.get(uncertainty_type, 0) + 1
-
-        # Count parameters with uncertainty
-        with_uncertainty = sum(
-            count
-            for uncertainty_type, count in type_counts.items()
-            if uncertainty_type not in [0, 1]
+        is_technosphere = np.array(
+            [
+                type_dictionary.get(param_type, "other") == "technosphere"
+                for param_type in self.tech_params["type"]
+            ],
+            dtype=bool,
         )
+        technosphere_exchanges = self.tech_params[is_technosphere]
 
-        # Print summary statistics
-        print(f"Total exchanges: {total}")
-        print(f"Exchanges with uncertainty: {with_uncertainty}")
-        if total > 0:
-            print(f"Percentage with uncertainty: {with_uncertainty/total*100:.2f}%\n")
-            print("Uncertainty type distribution:")
-            for uncertainty_type, count in type_counts.items():
-                label = uncertainty_dictionary[uncertainty_type]
-                count = type_counts.get(uncertainty_type, 0)
-                print(
-                    f"  Type {uncertainty_type} ({label}): {count} ({count/total*100:.1f}%)"
-                )
-        else:
-            print("No exchanges found.\n")
+        # split into foreground and background exchanges
+        is_foreground = self._foreground_mask(technosphere_exchanges)
 
-    def print_uncertainty_info_old(self, foreground_only=False):
-        """
-        Print summary statistics about uncertainty information in the exchanges of this LCA.
-        Uses the underlying Brightway exchange data structure for robust access.
+        def print_summary(title, exchanges):
+            # Get total number of exchanges
+            total = len(exchanges)
 
-        Parameters
-        ----------
-            foreground_only : bool, optional
-                Whether to consider only foreground exchanges. Default is False.
-        """
+            # Count uncertainty types
+            type_counts = {}
+            for param in exchanges:
+                uncertainty_type = int(param["uncertainty_type"])
+                type_counts[uncertainty_type] = type_counts.get(uncertainty_type, 0) + 1
 
-        # Get the complete list of technosphere exchanges
-        exchange_list = self.get_exchange_list(foreground_only=foreground_only)
-
-        # Uncertainty type mapping based on stats_arrays documentation
-        uncertainty_types = {
-            0: "Undefined",
-            1: "No uncertainty",
-            2: "Lognormal",
-            3: "Normal",
-            4: "Uniform",
-            5: "Triangular",
-            6: "Bernoulli",
-            7: "Discrete Uniform",
-            8: "Weibull",
-            9: "Gamma",
-            10: "Beta",
-            11: "Generalized Extreme Value",
-            12: "Student's T",
-        }
-
-        # Convert all exchanges to dicts for robust access
-        exc_dicts = [
-            exc.as_dict() if hasattr(exc, "as_dict") else exc for exc in exchange_list
-        ]
-
-        # Get total number of exchanges and categorize them into foregorund and background
-        total = len(exc_dicts)
-        fg = [
-            exc
-            for exc in exc_dicts
-            if not (
-                "ecoinvent" in str(exc.get("input", ("",))[0]).lower()
-                or "ecoinvent" in str(exc.get("output", ("",))[0]).lower()
+            # Count parameters with uncertainty
+            with_uncertainty = sum(
+                count
+                for uncertainty_type, count in type_counts.items()
+                if uncertainty_type not in [0, 1]
             )
-        ]
-        bg = [exc for exc in exc_dicts if exc not in fg]
 
-        # Count uncertainty types
-        with_uncertainty = [
-            exc
-            for exc in exc_dicts
-            if exc.get("uncertainty type") is not None
-            and exc.get("uncertainty type") not in [0, 1]
-        ]
-        type_counts = {}
-        for exc in exc_dicts:
-            t = exc.get("uncertainty type", 0)
-            type_counts[t] = type_counts.get(t, 0) + 1
+            # Print summary statistics
+            print(f"\n{title}")
+            print(f"  Number of exchanges: {total}")
+            if total > 0:
+                print(
+                    f"  Exchanges with uncertainty: {with_uncertainty} ({with_uncertainty/total*100:.2f}%)"
+                )
+                print("  Uncertainty type distribution:")
+                for uncertainty_type, count in sorted(type_counts.items()):
+                    label = uncertainty_dictionary.get(uncertainty_type, "Unknown")
+                    print(
+                        f"    Type {uncertainty_type} ({label}): {count} ({count/total*100:.1f}%)"
+                    )
+            else:
+                print("  No exchanges found.")
 
-        # Print summary statistics
-        print(f"Total exchanges: {total}")
-        print(f"Exchanges with uncertainty: {len(with_uncertainty)}")
-        print(f"Percentage with uncertainty: {len(with_uncertainty)/total*100:.2f}%\n")
-        print("Uncertainty type distribution:")
-        for t in range(13):
-            label = uncertainty_types[t]
-            count = type_counts.get(t, 0)
-            print(f"    Type {t} ({label}): {count} ({count/total*100:.1f}%)")
+        # Execute the summary printing for all, foreground, and background exchanges
+        print(f"Background databases: {self._background_description()}")
+        print_summary("All technosphere exchanges", technosphere_exchanges)
+        print_summary("Foreground exchanges", technosphere_exchanges[is_foreground])
+        print_summary("Background exchanges", technosphere_exchanges[~is_foreground])
 
     def print_stats(self, impcats=None):
         statistics = calculate_statistics(

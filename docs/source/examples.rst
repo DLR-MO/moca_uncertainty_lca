@@ -122,25 +122,35 @@ Before running a Monte Carlo simulation, it can be helpful to get an overview of
     if __name__ == "__main__":
         main()
 
-This will print a summary of the uncertainty information in your model, looking something like this:
+This will print a summary of the uncertainty information of the technosphere exchanges in your model, for all exchanges and separately for the foreground and background, looking something like this:
 
 .. code-block:: console
 
-    Total exchanges: x
-    Exchanges with uncertainty: x (x.x%)
+    Background databases: all databases with 'ecoinvent' in their name (default)
 
-    Uncertainty type distribution:
-        Type 4 (Uniform): x (x.x%)
+    All technosphere exchanges
+      Number of exchanges: x
+      Exchanges with uncertainty: x (x.xx%)
+      Uncertainty type distribution:
         Type 0 (Undefined): x (x.x%)
         Type 2 (Lognormal): x (x.x%)
-        Type 5 (Triangular): x (x.x%)
-        Type 3 (Normal): x (x.x%)
-
-    Foreground exchanges: x (x.x%)
-    Background exchanges: x (x.x%)
-
-    Foreground exchanges with uncertainty:
         Type 4 (Uniform): x (x.x%)
+
+    Foreground exchanges
+      ...
+
+    Background exchanges
+      ...
+
+By default, every database with 'ecoinvent' in its name counts as background and all other databases as foreground. If your background database is named differently, or you use other background databases, name them explicitly:
+
+.. code-block:: python
+
+    mc_lca = moca.MonteCarloLCA(
+        demand=demand,
+        lcia_method_name="EF v3.1 no LT",
+        background_databases=["my_ecoinvent_copy", "agribalyse"],
+    )
 
 To get more information on the different uncertainty distributions, please refer to the :ref:`faq`.
 
