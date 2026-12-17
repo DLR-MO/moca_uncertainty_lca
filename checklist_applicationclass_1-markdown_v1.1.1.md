@@ -22,7 +22,7 @@ In case of questions, you can contact the Software Engineering Contact of your i
 > Please note the status between "[]" and list remarks below a recommendation.
 
 ## Summary of Results
-The software uncertainty_lca implements 14 recommendations of application class 1.
+The software moca_uncertainty_lca implements 14 recommendations of application class 1.
 
 The focus of future improvements is on achieving readiness for publication on a public package index.
 

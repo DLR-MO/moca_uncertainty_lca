@@ -2,6 +2,6 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-import uncertainty_lca
+import moca_uncertainty_lca as moca
 
 print("Local install successful. Yay!")

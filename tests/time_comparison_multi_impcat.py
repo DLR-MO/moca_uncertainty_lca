@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-import uncertainty_lca as ulca
+import moca_uncertainty_lca as moca
 
 # import standard modules
 import time
@@ -12,12 +12,12 @@ import brightway2 as bw
 import json
 
 
-def run_uncertainty_lca():
+def run_moca():
     # start a timer for time-tracking
     start_time = time.time()
 
     # initialize the Monte Carlo LCA
-    mc_lca = ulca.MonteCarloLCA(demand, lcia_method_name=lcia_method_name)
+    mc_lca = moca.MonteCarloLCA(demand, lcia_method_name=lcia_method_name)
 
     # execute the Monte Carlo simulation
     mc_lca.execute_monte_carlo(iterations=100)
@@ -25,8 +25,8 @@ def run_uncertainty_lca():
     # retrieve the results and write them to files
     mc_results = mc_lca.mc_results
     # mc_lca.print_stats()
-    mc_lca.results_to_json(filename="ulca_mc_results.json")
-    mc_lca.stats_to_json(filename="ulca_mc_stats.json")
+    mc_lca.results_to_json(filename="moca_mc_results.json")
+    mc_lca.stats_to_json(filename="moca_mc_stats.json")
 
     # end the timer and print the time elapsed
     end_time = time.time()
@@ -34,7 +34,7 @@ def run_uncertainty_lca():
     dur_timedelta = timedelta(seconds=int(duration))
 
     print(
-        f"Time elapsed for uncertainty_lca: {duration:.2f} seconds = {duration // 60:.0f}:{int(duration % 60):02} minutes = {dur_timedelta}"
+        f"Time elapsed for moca: {duration:.2f} seconds = {duration // 60:.0f}:{int(duration % 60):02} minutes = {dur_timedelta}"
     )
 
 
@@ -84,5 +84,5 @@ if __name__ == "__main__":
     # build the demand dictionary for the Monte Carlo LCA
     demand = {bw.Database("foreground").get("fg_activity_0"): 1}
 
-    run_uncertainty_lca()
+    run_moca()
     run_brightway()

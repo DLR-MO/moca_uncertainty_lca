@@ -4,7 +4,7 @@
 
 # this works because we have a package structure and an editable install
 # (make sure to run 'pip install -e .' in the repository root first)
-import uncertainty_lca as ulca
+import moca_uncertainty_lca as moca
 
 # import standard modules
 import time
@@ -31,7 +31,7 @@ def test_lca_monte_carlo():
     demand = {bw.Database("foreground").get("fg_activity_0"): 1}
 
     # initialize the Monte Carlo LCA
-    mc_lca = ulca.MonteCarloLCA(demand, lcia_method_name)
+    mc_lca = moca.MonteCarloLCA(demand, lcia_method_name)
 
     # Print uncertainty info for the exchange list using the new method
     mc_lca.set_default_uncertainty()
