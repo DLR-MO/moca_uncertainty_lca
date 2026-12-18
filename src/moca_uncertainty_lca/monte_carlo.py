@@ -776,7 +776,7 @@ class MonteCarloLCA(bw.LCA):
                     exc._data['scale'] = 0.5952127450215152  # corresponds to Pedigree (5,5,5,5,5)
                 
                 else:
-                    raise ValueError("Invalid default_type. Choose either 'uniform' or 'lognormal'. You provided: {default_type}")
+                    raise ValueError(f"Invalid default_type. Choose either 'uniform' or 'lognormal'. You provided: {default_type}")
                 
                 # Save the updated exchange data
                 exc.save()
