@@ -35,7 +35,18 @@ def silence_logger(logger_name, level=logging.WARNING):
         yield
     finally:
         logger.setLevel(old_level)
-        
+
+
+def has_normal_sign_mismatch(params):
+    """
+    Whether the mean ('loc') of a normal distribution has a different sign than its amount, i.e. a positive mean for a
+    negative amount or vice versa. Works for a single parameter and (element-wise) for a parameter array.
+    Only meaningful for normal distributions (uncertainty type 3); the caller selects those.
+    """
+
+    return np.where(params['negative'], params['loc'] > 0, params['loc'] < 0)
+
+
 class MocaMCRandomNumberGenerator(MCRandomNumberGenerator):
     def generate(self, samples: int = 1) -> npt.NDArray:
         """Generate random samples.
@@ -77,24 +88,27 @@ class MocaMCRandomNumberGenerator(MCRandomNumberGenerator):
         """
         Enforce sign constraints on parameter bounds based on the 'negative' flag.
         Only modifies bounds when necessary (i.e., when bounds are missing or violate sign constraint).
-        This is computationally efficient as it avoids unnecessary operations for the majority of parameters.
+
+        Additionally, for faulty normal distributions whose mean ('loc') has a different sign than the amount,
+        the mean is set to the amount (keeping the scale), so that the sign of the original amount is kept.
         """
-        
-        for param in self.params:
-            
-            # Case 1: Negative parameter - maximum should be <= 0
-            if param['negative']:
-                maximum = param['maximum']
-                # Only modify if maximum is missing (NaN) or positive
-                if np.isnan(maximum) or maximum > 0:
-                    param['maximum'] = 0.0
-            
-            # Case 2: Positive parameter - minimum should be >= 0
-            else:
-                minimum = param['minimum']
-                # Only modify if minimum is missing (NaN) or negative
-                if np.isnan(minimum) or minimum < 0:
-                    param['minimum'] = 0.0
+
+        params = self.params
+        negative = params['negative']
+
+        # Normal distribution with a mean (loc) of the wrong sign: set loc to the amount, keep the scale
+        normal_mismatch = (params['uncertainty_type'] == 3) & has_normal_sign_mismatch(params)
+        params['loc'][normal_mismatch] = params['amount'][normal_mismatch]
+
+        # Case 1: Negative parameter - maximum should be <= 0
+        # Only modify if maximum is missing (NaN) or positive
+        fix_maximum = negative & (np.isnan(params['maximum']) | (params['maximum'] > 0))
+        params['maximum'][fix_maximum] = 0.0
+
+        # Case 2: Positive parameter - minimum should be >= 0
+        # Only modify if minimum is missing (NaN) or negative
+        fix_minimum = ~negative & (np.isnan(params['minimum']) | (params['minimum'] < 0))
+        params['minimum'][fix_minimum] = 0.0
 
 
 class MonteCarloLCA(bw.LCA):
@@ -250,15 +264,40 @@ class MonteCarloLCA(bw.LCA):
                             )
                         
                         raise ValueError(error_msg)
-                    
+
+        def report_normal_sign_mismatch(params_to_check, label) -> None:
+            """Report normal distributions whose mean (loc) has a different sign than the amount. MOCA fixes these automatically."""
+            normal_params = params_to_check[params_to_check["uncertainty_type"] == 3]
+            mismatch = normal_params[has_normal_sign_mismatch(normal_params)]
+
+            if len(mismatch):
+                info_msg = (
+                    f"Info: {len(mismatch)} {label} parameters with a normal distribution have a mean (loc) with a different sign than their amount.\n"
+                    f"MOCA fixes this automatically during sampling by setting the mean to the amount and keeping the scale, "
+                    f"so no action is needed.\n"
+                    f"The first 20 affected parameters are:\n"
+                )
+                for param in mismatch[:20]:  # Limit to first 20 for readability
+                    info_msg += (
+                        f"  - amount={float(param['amount']):.4e}, "
+                        f"loc={float(param['loc']):.4e}, "
+                        f"scale={float(param['scale']):.4e}"
+                        f"\n"
+                    )
+                print(info_msg)
+
         # make sure that the parameters to check are loaded, if not load them
         if not hasattr(self, 'tech_params') or not hasattr(self, 'bio_params'):
             self.load_lci_data()
-            
+
         # validate the parameters for technosphere and biosphere
         validate(self.tech_params)
         validate(self.bio_params)
-        
+
+        # report normal distributions with a mean of the wrong sign (fixed automatically by MocaMCRandomNumberGenerator)
+        report_normal_sign_mismatch(self.tech_params, "technosphere")
+        report_normal_sign_mismatch(self.bio_params, "biosphere")
+
         print("Biosphere and technosphere parameters have been validated successfully.")
         
         # validate the characterization factors for each LCIA method
