@@ -719,7 +719,8 @@ class MonteCarloLCA(bw.LCA):
     def set_default_uncertainty(self, default_type, foreground_only=False):
         """
         Add default uncertainty to exchanges missing uncertainty information.
-        
+        Exchanges with an amount of 0 are left without uncertainty.
+
         Parameters
         ----------
             default_type : str
@@ -736,13 +737,20 @@ class MonteCarloLCA(bw.LCA):
         
         print(f'Total number of technosphere exchanges: {len(exchange_list)}. Setting default uncertainty where missing...')
         start_time = time.time()
+        num_zero_amount = 0
         for exc in exchange_list:
             data = exc._data
-            
+
             # Check if uncertainty type is missing or set to 0 (undefined) or 1 (no uncertainty)
             if data.get('uncertainty type', 0) in (0, 1):
                 amt = data.get('amount', 0)
-                
+
+                # exchanges with an amount of 0 get no uncertainty: a range around 0 has no meaningful width and
+                # the lognormal distribution is not defined for 0
+                if amt == 0:
+                    num_zero_amount += 1
+                    continue
+
                 if default_type == 'uniform':
                     
                     exc._data['uncertainty type'] = 4 # corresponds to uniform distribution in stats_arrays
@@ -758,16 +766,13 @@ class MonteCarloLCA(bw.LCA):
                         # for negative amounts, invert the bounds
                         exc._data['minimum'] = -upper_bound
                         exc._data['maximum'] = -lower_bound
-                    elif amt == 0:
-                        exc._data['minimum'] = 0
-                        exc._data['maximum'] = 0.1
                     else:
                         raise ValueError("Amount is not a valid number.")
                     
                 elif default_type == 'lognormal':
                     exc._data['uncertainty type'] = 2 # corresponds to lognormal in stats_arrays
                     
-                    exc._data['loc'] = np.log(abs(amt)) if amt != 0 else 0
+                    exc._data['loc'] = np.log(abs(amt))
                     exc._data['scale'] = 0.5952127450215152  # corresponds to Pedigree (5,5,5,5,5)
                 
                 else:
@@ -775,6 +780,8 @@ class MonteCarloLCA(bw.LCA):
                 
                 # Save the updated exchange data
                 exc.save()
+        if num_zero_amount:
+            print(f'Skipped {num_zero_amount} exchanges with an amount of 0 (left without uncertainty).')
         print(f'Set default uncertainty in {time.time() - start_time:.2f} seconds.')
     
     def delete_all_uncertainty_data(self):
