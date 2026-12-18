@@ -122,6 +122,7 @@ class MonteCarloLCA(bw.LCA):
         run_parallel=True,
         num_cores=None,
         background_databases=None,
+        seed=None,
     ):
         """
         Initialize the MonteCarloLCA class.
@@ -143,10 +144,14 @@ class MonteCarloLCA(bw.LCA):
             background_databases : str or list of str, optional
                 Name(s) of the databases that count as background. All other databases count as foreground.
                 Default is None, which treats every database with 'ecoinvent' in its name as background.
+            seed : int, optional
+                Seed for the random number generators, to make the Monte Carlo results reproducible. Parallel runs are
+                only reproducible with the same seed and the same number of cores, and give different results than
+                serial runs with the same seed. Default is None, which gives different random numbers in every run.
         """
 
         # initialize the parent LCA class
-        super().__init__(demand)
+        super().__init__(demand, seed=seed)
 
         self.iterations = iterations
         self.run_parallel = run_parallel
@@ -209,10 +214,33 @@ class MonteCarloLCA(bw.LCA):
         ), "Monte Carlo simulation has not been executed yet. Please call 'execute_monte_carlo()' first."
         return self._mc_results
 
-    def mc_lci_preparation(self, iterations):
+    def mc_lci_preparation(self, iterations, seed_sequence=None):
         """
         Function to prepare the LCI for Monte Carlo simulation. This includes loading LCI data, generating random numbers, and building the demand array.
+
+        Parameters
+        ----------
+            iterations : int
+                Number of iterations to generate random numbers for.
+            seed_sequence : numpy.random.SeedSequence, optional
+                Seed sequence from which the seeds of all random number generators are derived. Default is None, which
+                uses 'self.seed' (random if 'self.seed' is None).
         """
+
+        # derive independent seeds for technosphere, biosphere and the characterisation factors of each LCIA method
+        # (using the same seed for all of them would give correlated random numbers)
+        if seed_sequence is None:
+            seed_sequence = np.random.SeedSequence(self.seed)
+        tech_seed_seq, bio_seed_seq, cf_seed_seq = seed_sequence.spawn(3)
+        tech_seed = int(tech_seed_seq.generate_state(1)[0])
+        bio_seed = int(bio_seed_seq.generate_state(1)[0])
+        self.cf_seeds = {
+            method: int(method_seed_seq.generate_state(1)[0])
+            for method, method_seed_seq in zip(self.lcia_methods, cf_seed_seq.spawn(len(self.lcia_methods)))
+        }
+
+        # random number generators for the characterisation factors are created once per LCIA method and run in 'mc_lcia_calculation()'
+        self.cf_rngs = {}
 
         # load LCI data
         self.load_lci_data()
@@ -229,12 +257,12 @@ class MonteCarloLCA(bw.LCA):
                 # Replace foreground values with sampled ones
                 if foreground_mask.any():
                     foreground_params = self.tech_params[foreground_mask]
-                    self.tech_rng = MocaMCRandomNumberGenerator(foreground_params, seed=self.seed, maximum_iterations=max(iterations, 50))
+                    self.tech_rng = MocaMCRandomNumberGenerator(foreground_params, seed=tech_seed, maximum_iterations=max(iterations, 50))
                     foreground_random = self.tech_rng.generate(iterations)
                     self.random_tech[foreground_mask] = foreground_random.reshape(len(foreground_params), iterations)
             else:
                 # Sample all technosphere parameters
-                self.tech_rng = MocaMCRandomNumberGenerator(self.tech_params, seed=self.seed, maximum_iterations=max(iterations, 50))
+                self.tech_rng = MocaMCRandomNumberGenerator(self.tech_params, seed=tech_seed, maximum_iterations=max(iterations, 50))
                 self.random_tech = self.tech_rng.generate(iterations).reshape(len(self.tech_params), iterations)
 
         # generate random numbers for biosphere
@@ -249,12 +277,12 @@ class MonteCarloLCA(bw.LCA):
                 # Replace foreground values with sampled ones
                 if foreground_mask.any():
                     foreground_params = self.bio_params[foreground_mask]
-                    self.bio_rng = MocaMCRandomNumberGenerator(foreground_params, seed=self.seed, maximum_iterations=max(iterations, 50))
+                    self.bio_rng = MocaMCRandomNumberGenerator(foreground_params, seed=bio_seed, maximum_iterations=max(iterations, 50))
                     foreground_random = self.bio_rng.generate(iterations)
                     self.random_bio[foreground_mask] = foreground_random.reshape(len(foreground_params), iterations)
             else:
                 # Sample all biosphere parameters
-                self.bio_rng = MocaMCRandomNumberGenerator(self.bio_params, seed=self.seed, maximum_iterations=max(iterations, 50))
+                self.bio_rng = MocaMCRandomNumberGenerator(self.bio_params, seed=bio_seed, maximum_iterations=max(iterations, 50))
                 self.random_bio = self.bio_rng.generate(iterations).reshape(len(self.bio_params), iterations)
 
         # build the demand array
@@ -382,8 +410,10 @@ class MonteCarloLCA(bw.LCA):
 
         # if characterisation factor uncertainty is included, generate random numbers for characterization matrix and rebuild it
         if self.include_cfs:
-            self.cf_rng = MCRandomNumberGenerator(self.cf_params, seed=self.seed)
-            self.rebuild_characterization_matrix(self.cf_rng.next())
+            # create the random number generator only once per LCIA method, so that each iteration gets new random numbers
+            if self.method not in self.cf_rngs:
+                self.cf_rngs[self.method] = MCRandomNumberGenerator(self.cf_params, seed=self.cf_seeds[self.method])
+            self.rebuild_characterization_matrix(self.cf_rngs[self.method].next())
         else:
             self.rebuild_characterization_matrix(self.cf_params['amount'])
 
@@ -446,8 +476,8 @@ class MonteCarloLCA(bw.LCA):
         # each worker will perform a subset of the iterations
         mc_results = {key: [] for key in self.key_list}
 
-        # load data and rebuild matrices
-        self.mc_lci_preparation(iterations)
+        # load data and rebuild matrices (random numbers are derived from 'self.seed', random if it is None)
+        self.mc_lci_preparation(iterations, np.random.SeedSequence(self.seed))
 
         # this is performing the actual Monte Carlo simulation
         for j in tqdm.tqdm(
@@ -503,8 +533,12 @@ class MonteCarloLCA(bw.LCA):
         manager = Manager()
         progress_queue = manager.Queue()
 
+        # give every worker its own seed sequence derived from 'self.seed' (random if it is None), so that the workers
+        # draw different random numbers while results stay reproducible for a given seed and number of workers
+        worker_seed_sequences = np.random.SeedSequence(self.seed).spawn(num_workers)
+
         # create a list of arguments for the worker processes
-        args = [(iterations_per_worker[i], progress_queue) for i in range(num_workers)]
+        args = [(iterations_per_worker[i], progress_queue, worker_seed_sequences[i]) for i in range(num_workers)]
 
         print(
             f"Performing Monte Carlo simulation for demand: {self.demand_act['name']}"
@@ -554,13 +588,15 @@ class MonteCarloLCA(bw.LCA):
                 Number of iterations to perform in this worker.
             progress_queue : Queue
                 Queue for reporting progress.
+            seed_sequence : numpy.random.SeedSequence
+                Seed sequence of this worker, from which the seeds of its random number generators are derived.
 
         Returns
         -------
             mc_results : dict
                 Dictionary containing the Monte Carlo results
         """
-        iterations, progress_queue = args
+        iterations, progress_queue, seed_sequence = args
 
         # re-initialize the project and Brightway infrastructure within the worker
         # this is needed for the parallelisation because Brightway is not thread-safe
@@ -570,7 +606,7 @@ class MonteCarloLCA(bw.LCA):
         worker_mc_results = {key: [] for key in self.key_list}
 
         # load data and rebuild matrices
-        self.mc_lci_preparation(iterations)
+        self.mc_lci_preparation(iterations, seed_sequence)
 
         # this is performing the actual Monte Carlo simulation
         for j in range(iterations):
