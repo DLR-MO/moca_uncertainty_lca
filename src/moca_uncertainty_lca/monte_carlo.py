@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # import brightway
-import brightway2 as bw
+import brightway25 as bw
 
 # import standard python libraries
 import numpy as np

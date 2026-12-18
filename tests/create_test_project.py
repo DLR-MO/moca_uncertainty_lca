@@ -6,7 +6,7 @@
 import time
 from datetime import timedelta
 
-import brightway2 as bw
+import brightway25 as bw
 
 
 def create_test_project():
