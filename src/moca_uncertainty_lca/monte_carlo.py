@@ -151,6 +151,12 @@ class MonteCarloLCA(bw.LCA):
         self.iterations = iterations
         self.run_parallel = run_parallel
 
+        # which uncertainties to include in the Monte Carlo simulation (set per run in 'execute_monte_carlo()')
+        self.include_technosphere = True
+        self.include_biosphere = True
+        self.include_cfs = True
+        self.foreground_only = False
+
         self.demand_act = list(demand.keys())[0]
         self.iterations = iterations
 
@@ -211,13 +217,45 @@ class MonteCarloLCA(bw.LCA):
         # load LCI data
         self.load_lci_data()
 
-        # generate random numbers for technosphere and biosphere matrices
-        self.tech_rng = MocaMCRandomNumberGenerator(self.tech_params, seed=self.seed, maximum_iterations=iterations)
-        self.bio_rng = MocaMCRandomNumberGenerator(self.bio_params, seed=self.seed, maximum_iterations=iterations)
-        
-        # generate all random numbers at once for efficiency
-        self.random_tech = self.tech_rng.generate(iterations)
-        self.random_bio = self.bio_rng.generate(iterations)
+        # generate random numbers for technosphere
+        if self.include_technosphere:
+            if self.foreground_only:
+                # Only sample foreground parameters
+                foreground_mask = self._foreground_mask(self.tech_params)
+
+                # Initialize random_tech with deterministic background values
+                self.random_tech = np.tile(self.tech_params['amount'], (iterations, 1)).T
+
+                # Replace foreground values with sampled ones
+                if foreground_mask.any():
+                    foreground_params = self.tech_params[foreground_mask]
+                    self.tech_rng = MocaMCRandomNumberGenerator(foreground_params, seed=self.seed, maximum_iterations=max(iterations, 50))
+                    foreground_random = self.tech_rng.generate(iterations)
+                    self.random_tech[foreground_mask] = foreground_random.reshape(len(foreground_params), iterations)
+            else:
+                # Sample all technosphere parameters
+                self.tech_rng = MocaMCRandomNumberGenerator(self.tech_params, seed=self.seed, maximum_iterations=max(iterations, 50))
+                self.random_tech = self.tech_rng.generate(iterations).reshape(len(self.tech_params), iterations)
+
+        # generate random numbers for biosphere
+        if self.include_biosphere:
+            if self.foreground_only:
+                # Only sample foreground parameters
+                foreground_mask = self._foreground_mask(self.bio_params)
+
+                # Initialize random_bio with deterministic background values
+                self.random_bio = np.tile(self.bio_params['amount'], (iterations, 1)).T
+
+                # Replace foreground values with sampled ones
+                if foreground_mask.any():
+                    foreground_params = self.bio_params[foreground_mask]
+                    self.bio_rng = MocaMCRandomNumberGenerator(foreground_params, seed=self.seed, maximum_iterations=max(iterations, 50))
+                    foreground_random = self.bio_rng.generate(iterations)
+                    self.random_bio[foreground_mask] = foreground_random.reshape(len(foreground_params), iterations)
+            else:
+                # Sample all biosphere parameters
+                self.bio_rng = MocaMCRandomNumberGenerator(self.bio_params, seed=self.seed, maximum_iterations=max(iterations, 50))
+                self.random_bio = self.bio_rng.generate(iterations).reshape(len(self.bio_params), iterations)
 
         # build the demand array
         self.build_demand_array()
@@ -313,16 +351,23 @@ class MonteCarloLCA(bw.LCA):
         Function to perform the LCI for one Monte Carlo iteration. This includes rebuilding the technosphere and biosphere matrices with random values.
         """
 
-        assert hasattr(
-            self, "random_tech"
-        ), "Random numbers for technosphere matrix not found. Please run 'mc_lci_preparation()' first."
-        assert hasattr(
-            self, "random_bio"
-        ), "Random numbers for biosphere matrix not found. Please run 'mc_lci_preparation()' first."
+        # if technosphere uncertainty is included, rebuild technosphere matrix with random values
+        if self.include_technosphere:
+            assert hasattr(
+                self, "random_tech"
+            ), "Random numbers for technosphere matrix not found. Please run 'mc_lci_preparation()' first."
+            self.rebuild_technosphere_matrix(self.random_tech[:, slice_index])
+        else:
+            self.rebuild_technosphere_matrix(self.tech_params['amount'])
 
-        # rebuild the technosphere and biosphere matrices with random values
-        self.rebuild_technosphere_matrix(self.random_tech[:, slice_index])
-        self.rebuild_biosphere_matrix(self.random_bio[:, slice_index])
+        # if biosphere uncertainty is included, rebuild biosphere matrix with random values
+        if self.include_biosphere:
+            assert hasattr(
+                self, "random_bio"
+            ), "Random numbers for biosphere matrix not found. Please run 'mc_lci_preparation()' first."
+            self.rebuild_biosphere_matrix(self.random_bio[:, slice_index])
+        else:
+            self.rebuild_biosphere_matrix(self.bio_params['amount'])
 
         # perform the LCI
         self.lci_calculation()
@@ -335,14 +380,21 @@ class MonteCarloLCA(bw.LCA):
         # load LCIA data
         self.load_lcia_data()
 
-        # generate random numbers for characterization matrix and rebuild it
-        self.cf_rng = MCRandomNumberGenerator(self.cf_params, seed=self.seed)
-        self.rebuild_characterization_matrix(self.cf_rng.next())
+        # if characterisation factor uncertainty is included, generate random numbers for characterization matrix and rebuild it
+        if self.include_cfs:
+            self.cf_rng = MCRandomNumberGenerator(self.cf_params, seed=self.seed)
+            self.rebuild_characterization_matrix(self.cf_rng.next())
+        else:
+            self.rebuild_characterization_matrix(self.cf_params['amount'])
 
         # perform the LCIA
         self.lcia_calculation()
 
-    def execute_monte_carlo(self, iterations=None):
+    def execute_monte_carlo(self, iterations=None,
+                            include_technosphere=True,
+                            include_biosphere=True,
+                            include_cfs=True,
+                            foreground_only=False):
         """
         Function to perform a Monte Carlo simulation. It decides whether or not to run in parallel based on the 'run_parallel' attribute. Then, it calls either 'execute_serial_monte_carlo()' or 'execute_parallel_monte_carlo()'.
 
@@ -350,7 +402,22 @@ class MonteCarloLCA(bw.LCA):
         ----------
             iterations : int, optional
                 Number of iterations for the Monte Carlo simulation. If None, the number of iterations provided during initialization is used.
+            include_technosphere : bool, optional
+                Whether to include the uncertainty of the technosphere exchanges. If False, their deterministic amounts are used. Default is True.
+            include_biosphere : bool, optional
+                Whether to include the uncertainty of the biosphere exchanges. If False, their deterministic amounts are used. Default is True.
+            include_cfs : bool, optional
+                Whether to include the uncertainty of the characterisation factors. If False, their deterministic values are used. Default is True.
+            foreground_only : bool, optional
+                Whether to only include the uncertainty of foreground exchanges (technosphere and biosphere).
+                Background exchanges then use their deterministic amounts. Which databases count as background is set
+                with 'background_databases' at initialisation. Default is False.
         """
+
+        self.include_technosphere = include_technosphere
+        self.include_biosphere = include_biosphere
+        self.include_cfs = include_cfs
+        self.foreground_only = foreground_only
 
         # determine the number of iterations and make sure it is valid
         if iterations is not None:
