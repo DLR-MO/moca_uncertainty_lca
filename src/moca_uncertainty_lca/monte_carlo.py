@@ -782,6 +782,12 @@ class MonteCarloLCA(bw.LCA):
                 exc.save()
         if num_zero_amount:
             print(f'Skipped {num_zero_amount} exchanges with an amount of 0 (left without uncertainty).')
+            
+        # rebuild the processed arrays of the changed databases, so that this and other LCA objects use the new data
+        # ('exc.save()' only updates the SQLite database in the backend whereas the LCA object uses the processed arrays as "copies" of the data in the frontend;
+        # otherwise the arrays are only rebuilt when a new LCA object is created)
+        bw.databases.clean()
+
         print(f'Set default uncertainty in {time.time() - start_time:.2f} seconds.')
     
     def delete_all_uncertainty_data(self):
@@ -804,7 +810,12 @@ class MonteCarloLCA(bw.LCA):
                 if key in data:
                     del data[key]
             exc.save()
-        
+
+        # rebuild the processed arrays of the changed databases, so that this and other LCA objects use the new data
+        # ('exc.save()' only updates the SQLite database in the backend whereas the LCA object uses the processed arrays as "copies" of the data in the frontend;
+        # otherwise the arrays are only rebuilt when a new LCA object is created)
+        bw.databases.clean()
+
     def exchange_list_to_excel(self, filename=None, identifier='name', folder_path=None, foreground_only=False):
         """
         Save technosphere exchanges to an Excel file.
