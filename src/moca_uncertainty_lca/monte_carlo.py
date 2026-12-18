@@ -1249,3 +1249,5 @@ def write_json(filename, dict_to_write, folder_path=None):
 
     with open(os.path.join(folder_path, filename), "w") as file:
         json.dump(dict_to_write, file, indent=4)
+
+    print(f"Successfully wrote to {os.path.join(folder_path, filename)}")
