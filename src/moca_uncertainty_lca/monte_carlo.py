@@ -991,7 +991,7 @@ class MonteCarloLCA(bw.LCA):
 
             # sample with the same random number generator as the Monte Carlo simulation
             # (invalid input data raises an error here; use 'validate_input_parameters()' to find it)
-            rng = MocaMCRandomNumberGenerator(selected.copy(), seed=self.seed)
+            rng = MocaMCRandomNumberGenerator(selected.copy(), seed=self.seed, maximum_iterations=max(iterations, 50))
             all_samples = rng.generate(iterations)
 
             for i, (param, samples) in enumerate(
