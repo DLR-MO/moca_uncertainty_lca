@@ -25,7 +25,7 @@ push = true
     '__version__ = "{version}"'
     ]
 "CITATION.cff" = [
-    'version: {version}'
+    '^version: {version}'
     ]
 "setup.cfg" = [
     'version = {version}'

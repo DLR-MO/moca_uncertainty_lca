@@ -7,14 +7,17 @@ import brightway2 as bw
 
 # import standard python libraries
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import json
 import os
+import re
 import sys
 import time
 
 # import multiprocessing libraries and a library to make progress bars (tqdm)
 from stats_arrays import MCRandomNumberGenerator
+from stats_arrays.uncertainty_choices import uncertainty_choices
 import tqdm
 from multiprocessing import Pool, cpu_count, Manager
 
@@ -34,6 +37,80 @@ def silence_logger(logger_name, level=logging.WARNING):
         logger.setLevel(old_level)
 
 
+def has_normal_sign_mismatch(params):
+    """
+    Whether the mean ('loc') of a normal distribution has a different sign than its amount, i.e. a positive mean for a
+    negative amount or vice versa. Works for a single parameter and (element-wise) for a parameter array.
+    Only meaningful for normal distributions (uncertainty type 3); the caller selects those.
+    """
+
+    return np.where(params['negative'], params['loc'] > 0, params['loc'] < 0)
+
+
+class MocaMCRandomNumberGenerator(MCRandomNumberGenerator):
+    def generate(self, samples: int = 1) -> npt.NDArray:
+        """Generate random samples.
+
+        If ``samples`` is one, return a one-dimensional array. Otherwise returns a ``num_parameters, samples`` array.
+        """
+        
+        # Enforce sign constraints on bounds before generating samples
+        self._enforce_sign_constraints_on_bounds()
+        
+        if samples == 1:
+            self.random_data = np.zeros(self.length)
+        else:
+            self.random_data = np.zeros((self.length, samples))
+
+        offset = 0
+        for uncertainty_type in self.choices:
+            numparams = self.positions[uncertainty_type]
+            if not numparams:
+                continue
+            random_data = uncertainty_type.bounded_random_variables(
+                self.params[offset : numparams + offset],
+                samples,
+                self.random,
+                self.maximum_iterations,
+            )
+            if samples == 1:
+                if len(random_data.shape) == 2:
+                    random_data = random_data[:, 0]  # Restore to 1-d
+                self.random_data[offset : numparams + offset] = random_data
+            else:
+                self.random_data[offset : numparams + offset, :] = random_data
+            offset += numparams
+
+        self.random_data = self.random_data[self.reverse_ordering]
+        return self.random_data
+    
+    def _enforce_sign_constraints_on_bounds(self):
+        """
+        Enforce sign constraints on parameter bounds based on the 'negative' flag.
+        Only modifies bounds when necessary (i.e., when bounds are missing or violate sign constraint).
+
+        Additionally, for faulty normal distributions whose mean ('loc') has a different sign than the amount,
+        the mean is set to the amount (keeping the scale), so that the sign of the original amount is kept.
+        """
+
+        params = self.params
+        negative = params['negative']
+
+        # Normal distribution with a mean (loc) of the wrong sign: set loc to the amount, keep the scale
+        normal_mismatch = (params['uncertainty_type'] == 3) & has_normal_sign_mismatch(params)
+        params['loc'][normal_mismatch] = params['amount'][normal_mismatch]
+
+        # Case 1: Negative parameter - maximum should be <= 0
+        # Only modify if maximum is missing (NaN) or positive
+        fix_maximum = negative & (np.isnan(params['maximum']) | (params['maximum'] > 0))
+        params['maximum'][fix_maximum] = 0.0
+
+        # Case 2: Positive parameter - minimum should be >= 0
+        # Only modify if minimum is missing (NaN) or negative
+        fix_minimum = ~negative & (np.isnan(params['minimum']) | (params['minimum'] < 0))
+        params['minimum'][fix_minimum] = 0.0
+
+
 class MonteCarloLCA(bw.LCA):
 
     def __init__(
@@ -44,6 +121,8 @@ class MonteCarloLCA(bw.LCA):
         iterations=None,
         run_parallel=True,
         num_cores=None,
+        background_databases=None,
+        seed=None,
     ):
         """
         Initialize the MonteCarloLCA class.
@@ -62,13 +141,26 @@ class MonteCarloLCA(bw.LCA):
                 Whether to run the Monte Carlo simulation in parallel. Default is True.
             num_cores : int, optional
                 Number of CPU cores to use for parallel processing. Default is None, which results in the use of all available cores up to a maximum of 60.
+            background_databases : str or list of str, optional
+                Name(s) of the databases that count as background. All other databases count as foreground.
+                Default is None, which treats every database with 'ecoinvent' in its name as background.
+            seed : int, optional
+                Seed for the random number generators, to make the Monte Carlo results reproducible. Parallel runs are
+                only reproducible with the same seed and the same number of cores, and give different results than
+                serial runs with the same seed. Default is None, which gives different random numbers in every run.
         """
 
         # initialize the parent LCA class
-        super().__init__(demand)
+        super().__init__(demand, seed=seed)
 
         self.iterations = iterations
         self.run_parallel = run_parallel
+
+        # which uncertainties to include in the Monte Carlo simulation (set per run in 'execute_monte_carlo()')
+        self.include_technosphere = True
+        self.include_biosphere = True
+        self.include_cfs = True
+        self.foreground_only = False
 
         self.demand_act = list(demand.keys())[0]
         self.iterations = iterations
@@ -81,6 +173,21 @@ class MonteCarloLCA(bw.LCA):
         self.num_cores = (
             min(num_cores, max_cores) if num_cores is not None else max_cores
         )
+
+        # databases that count as background (None = every database with 'ecoinvent' in its name)
+        if isinstance(background_databases, str):
+            background_databases = [background_databases]
+        if background_databases is not None:
+            unknown_databases = [
+                db for db in background_databases if db not in bw.databases
+            ]
+            if unknown_databases:
+                raise ValueError(
+                    f"Background database(s) {unknown_databases} not found in project '{self.brightway_project}'. "
+                    f"Available databases: {list(bw.databases)}"
+                )
+            background_databases = set(background_databases)
+        self.background_databases = background_databases
 
         if lcia_methods is None:
             assert (
@@ -107,38 +214,188 @@ class MonteCarloLCA(bw.LCA):
         ), "Monte Carlo simulation has not been executed yet. Please call 'execute_monte_carlo()' first."
         return self._mc_results
 
-    def mc_lci_preparation(self, iterations):
+    def mc_lci_preparation(self, iterations, seed_sequence=None):
         """
         Function to prepare the LCI for Monte Carlo simulation. This includes loading LCI data, generating random numbers, and building the demand array.
+
+        Parameters
+        ----------
+            iterations : int
+                Number of iterations to generate random numbers for.
+            seed_sequence : numpy.random.SeedSequence, optional
+                Seed sequence from which the seeds of all random number generators are derived. Default is None, which
+                uses 'self.seed' (random if 'self.seed' is None).
         """
+
+        # derive independent seeds for technosphere, biosphere and the characterisation factors of each LCIA method
+        # (using the same seed for all of them would give correlated random numbers)
+        if seed_sequence is None:
+            seed_sequence = np.random.SeedSequence(self.seed)
+        tech_seed_seq, bio_seed_seq, cf_seed_seq = seed_sequence.spawn(3)
+        tech_seed = int(tech_seed_seq.generate_state(1)[0])
+        bio_seed = int(bio_seed_seq.generate_state(1)[0])
+        self.cf_seeds = {
+            method: int(method_seed_seq.generate_state(1)[0])
+            for method, method_seed_seq in zip(self.lcia_methods, cf_seed_seq.spawn(len(self.lcia_methods)))
+        }
+
+        # random number generators for the characterisation factors are created once per LCIA method and run in 'mc_lcia_calculation()'
+        self.cf_rngs = {}
 
         # load LCI data
         self.load_lci_data()
 
-        # generate random numbers for technosphere and biosphere matrices
-        self.tech_rng = MCRandomNumberGenerator(self.tech_params, seed=self.seed)
-        self.bio_rng = MCRandomNumberGenerator(self.bio_params, seed=self.seed)
-        self.random_tech = self.tech_rng.generate(iterations)
-        self.random_bio = self.bio_rng.generate(iterations)
+        # generate random numbers for technosphere
+        if self.include_technosphere:
+            if self.foreground_only:
+                # Only sample foreground parameters
+                foreground_mask = self._foreground_mask(self.tech_params)
+
+                # Initialize random_tech with deterministic background values
+                self.random_tech = np.tile(self.tech_params['amount'], (iterations, 1)).T
+
+                # Replace foreground values with sampled ones
+                if foreground_mask.any():
+                    foreground_params = self.tech_params[foreground_mask]
+                    self.tech_rng = MocaMCRandomNumberGenerator(foreground_params, seed=tech_seed, maximum_iterations=max(iterations, 50))
+                    foreground_random = self.tech_rng.generate(iterations)
+                    self.random_tech[foreground_mask] = foreground_random.reshape(len(foreground_params), iterations)
+            else:
+                # Sample all technosphere parameters
+                self.tech_rng = MocaMCRandomNumberGenerator(self.tech_params, seed=tech_seed, maximum_iterations=max(iterations, 50))
+                self.random_tech = self.tech_rng.generate(iterations).reshape(len(self.tech_params), iterations)
+
+        # generate random numbers for biosphere
+        if self.include_biosphere:
+            if self.foreground_only:
+                # Only sample foreground parameters
+                foreground_mask = self._foreground_mask(self.bio_params)
+
+                # Initialize random_bio with deterministic background values
+                self.random_bio = np.tile(self.bio_params['amount'], (iterations, 1)).T
+
+                # Replace foreground values with sampled ones
+                if foreground_mask.any():
+                    foreground_params = self.bio_params[foreground_mask]
+                    self.bio_rng = MocaMCRandomNumberGenerator(foreground_params, seed=bio_seed, maximum_iterations=max(iterations, 50))
+                    foreground_random = self.bio_rng.generate(iterations)
+                    self.random_bio[foreground_mask] = foreground_random.reshape(len(foreground_params), iterations)
+            else:
+                # Sample all biosphere parameters
+                self.bio_rng = MocaMCRandomNumberGenerator(self.bio_params, seed=bio_seed, maximum_iterations=max(iterations, 50))
+                self.random_bio = self.bio_rng.generate(iterations).reshape(len(self.bio_params), iterations)
 
         # build the demand array
         self.build_demand_array()
+        
+    def validate_input_parameters(self):
+                
+        def validate(params_to_check) -> None:
+            """Verify that all uncertainty types are allowed, and parameter validate using distribution class methods"""
+            ids = set(np.unique(params_to_check["uncertainty_type"]))
+            extra_ids = ids.difference(set([x.id for x in uncertainty_choices]))
+            if extra_ids:
+                raise ValueError(
+                    "Uncertainty type id(s) {} are not valid".format(extra_ids)
+                )
 
+            for uncertainty_type in uncertainty_choices:
+                mask = params_to_check["uncertainty_type"] == uncertainty_type.id
+                if mask.sum():
+                    
+                    invalid_mask = (params_to_check[mask]["minimum"] >= params_to_check[mask]["maximum"])
+                    count_invalid = invalid_mask.sum()
+                    
+                    if count_invalid:
+
+                        # Create detailed error message
+                        error_msg = (
+                            f"Validation failed for uncertainty type {uncertainty_type.__name__}\n"
+                            f"Number of failing parameters: {count_invalid}\n\n"
+                            f"The first 20 failing parameters are:\n"
+                        )
+                        
+                        # Get the failing parameters
+                        failing_params = params_to_check[mask][invalid_mask]
+                        
+                        # Add details of each failing parameter to the error message
+                        for param in failing_params[:20]:  # Limit to first 20 for readability
+                            error_msg += (
+                                f"  - amount={float(param['amount']):.4e}, "
+                                f"loc={float(param['loc']):.4e}, "
+                                f"scale={float(param['scale']):.4e}, "
+                                f"min={float(param['minimum']):.4e}, "
+                                f"max={float(param['maximum']):.4e}, "
+                                f"\n"
+                            )
+                        
+                        raise ValueError(error_msg)
+
+        def report_normal_sign_mismatch(params_to_check, label) -> None:
+            """Report normal distributions whose mean (loc) has a different sign than the amount. MOCA fixes these automatically."""
+            normal_params = params_to_check[params_to_check["uncertainty_type"] == 3]
+            mismatch = normal_params[has_normal_sign_mismatch(normal_params)]
+
+            if len(mismatch):
+                info_msg = (
+                    f"Info: {len(mismatch)} {label} parameters with a normal distribution have a mean (loc) with a different sign than their amount.\n"
+                    f"MOCA fixes this automatically during sampling by setting the mean to the amount and keeping the scale, "
+                    f"so no action is needed.\n"
+                    f"The first 20 affected parameters are:\n"
+                )
+                for param in mismatch[:20]:  # Limit to first 20 for readability
+                    info_msg += (
+                        f"  - amount={float(param['amount']):.4e}, "
+                        f"loc={float(param['loc']):.4e}, "
+                        f"scale={float(param['scale']):.4e}"
+                        f"\n"
+                    )
+                print(info_msg)
+
+        # make sure that the parameters to check are loaded, if not load them
+        if not hasattr(self, 'tech_params') or not hasattr(self, 'bio_params'):
+            self.load_lci_data()
+
+        # validate the parameters for technosphere and biosphere
+        validate(self.tech_params)
+        validate(self.bio_params)
+
+        # report normal distributions with a mean of the wrong sign (fixed automatically by MocaMCRandomNumberGenerator)
+        report_normal_sign_mismatch(self.tech_params, "technosphere")
+        report_normal_sign_mismatch(self.bio_params, "biosphere")
+
+        print("Biosphere and technosphere parameters have been validated successfully.")
+        
+        # validate the characterization factors for each LCIA method
+        for method in self.lcia_methods:
+            self.switch_method(method)
+            self.load_lcia_data()
+            validate(self.cf_params)
+              
+        print("Characterisation factors have been validated successfully.")
+        
     def mc_lci_calculation(self, slice_index):
         """
         Function to perform the LCI for one Monte Carlo iteration. This includes rebuilding the technosphere and biosphere matrices with random values.
         """
 
-        assert hasattr(
-            self, "random_tech"
-        ), "Random numbers for technosphere matrix not found. Please run 'mc_lci_preparation()' first."
-        assert hasattr(
-            self, "random_bio"
-        ), "Random numbers for biosphere matrix not found. Please run 'mc_lci_preparation()' first."
+        # if technosphere uncertainty is included, rebuild technosphere matrix with random values
+        if self.include_technosphere:
+            assert hasattr(
+                self, "random_tech"
+            ), "Random numbers for technosphere matrix not found. Please run 'mc_lci_preparation()' first."
+            self.rebuild_technosphere_matrix(self.random_tech[:, slice_index])
+        else:
+            self.rebuild_technosphere_matrix(self.tech_params['amount'])
 
-        # rebuild the technosphere and biosphere matrices with random values
-        self.rebuild_technosphere_matrix(self.random_tech[:, slice_index])
-        self.rebuild_biosphere_matrix(self.random_bio[:, slice_index])
+        # if biosphere uncertainty is included, rebuild biosphere matrix with random values
+        if self.include_biosphere:
+            assert hasattr(
+                self, "random_bio"
+            ), "Random numbers for biosphere matrix not found. Please run 'mc_lci_preparation()' first."
+            self.rebuild_biosphere_matrix(self.random_bio[:, slice_index])
+        else:
+            self.rebuild_biosphere_matrix(self.bio_params['amount'])
 
         # perform the LCI
         self.lci_calculation()
@@ -151,14 +408,23 @@ class MonteCarloLCA(bw.LCA):
         # load LCIA data
         self.load_lcia_data()
 
-        # generate random numbers for characterization matrix and rebuild it
-        self.cf_rng = MCRandomNumberGenerator(self.cf_params, seed=self.seed)
-        self.rebuild_characterization_matrix(self.cf_rng.next())
+        # if characterisation factor uncertainty is included, generate random numbers for characterization matrix and rebuild it
+        if self.include_cfs:
+            # create the random number generator only once per LCIA method, so that each iteration gets new random numbers
+            if self.method not in self.cf_rngs:
+                self.cf_rngs[self.method] = MCRandomNumberGenerator(self.cf_params, seed=self.cf_seeds[self.method])
+            self.rebuild_characterization_matrix(self.cf_rngs[self.method].next())
+        else:
+            self.rebuild_characterization_matrix(self.cf_params['amount'])
 
         # perform the LCIA
         self.lcia_calculation()
 
-    def execute_monte_carlo(self, iterations=None):
+    def execute_monte_carlo(self, iterations=None,
+                            include_technosphere=True,
+                            include_biosphere=True,
+                            include_cfs=True,
+                            foreground_only=False):
         """
         Function to perform a Monte Carlo simulation. It decides whether or not to run in parallel based on the 'run_parallel' attribute. Then, it calls either 'execute_serial_monte_carlo()' or 'execute_parallel_monte_carlo()'.
 
@@ -166,7 +432,22 @@ class MonteCarloLCA(bw.LCA):
         ----------
             iterations : int, optional
                 Number of iterations for the Monte Carlo simulation. If None, the number of iterations provided during initialization is used.
+            include_technosphere : bool, optional
+                Whether to include the uncertainty of the technosphere exchanges. If False, their deterministic amounts are used. Default is True.
+            include_biosphere : bool, optional
+                Whether to include the uncertainty of the biosphere exchanges. If False, their deterministic amounts are used. Default is True.
+            include_cfs : bool, optional
+                Whether to include the uncertainty of the characterisation factors. If False, their deterministic values are used. Default is True.
+            foreground_only : bool, optional
+                Whether to only include the uncertainty of foreground exchanges (technosphere and biosphere).
+                Background exchanges then use their deterministic amounts. Which databases count as background is set
+                with 'background_databases' at initialisation. Default is False.
         """
+
+        self.include_technosphere = include_technosphere
+        self.include_biosphere = include_biosphere
+        self.include_cfs = include_cfs
+        self.foreground_only = foreground_only
 
         # determine the number of iterations and make sure it is valid
         if iterations is not None:
@@ -195,8 +476,8 @@ class MonteCarloLCA(bw.LCA):
         # each worker will perform a subset of the iterations
         mc_results = {key: [] for key in self.key_list}
 
-        # load data and rebuild matrices
-        self.mc_lci_preparation(iterations)
+        # load data and rebuild matrices (random numbers are derived from 'self.seed', random if it is None)
+        self.mc_lci_preparation(iterations, np.random.SeedSequence(self.seed))
 
         # this is performing the actual Monte Carlo simulation
         for j in tqdm.tqdm(
@@ -252,8 +533,12 @@ class MonteCarloLCA(bw.LCA):
         manager = Manager()
         progress_queue = manager.Queue()
 
+        # give every worker its own seed sequence derived from 'self.seed' (random if it is None), so that the workers
+        # draw different random numbers while results stay reproducible for a given seed and number of workers
+        worker_seed_sequences = np.random.SeedSequence(self.seed).spawn(num_workers)
+
         # create a list of arguments for the worker processes
-        args = [(iterations_per_worker[i], progress_queue) for i in range(num_workers)]
+        args = [(iterations_per_worker[i], progress_queue, worker_seed_sequences[i]) for i in range(num_workers)]
 
         print(
             f"Performing Monte Carlo simulation for demand: {self.demand_act['name']}"
@@ -303,13 +588,15 @@ class MonteCarloLCA(bw.LCA):
                 Number of iterations to perform in this worker.
             progress_queue : Queue
                 Queue for reporting progress.
+            seed_sequence : numpy.random.SeedSequence
+                Seed sequence of this worker, from which the seeds of its random number generators are derived.
 
         Returns
         -------
             mc_results : dict
                 Dictionary containing the Monte Carlo results
         """
-        iterations, progress_queue = args
+        iterations, progress_queue, seed_sequence = args
 
         # re-initialize the project and Brightway infrastructure within the worker
         # this is needed for the parallelisation because Brightway is not thread-safe
@@ -319,7 +606,7 @@ class MonteCarloLCA(bw.LCA):
         worker_mc_results = {key: [] for key in self.key_list}
 
         # load data and rebuild matrices
-        self.mc_lci_preparation(iterations)
+        self.mc_lci_preparation(iterations, seed_sequence)
 
         # this is performing the actual Monte Carlo simulation
         for j in range(iterations):
@@ -433,10 +720,13 @@ class MonteCarloLCA(bw.LCA):
                 List of technosphere exchanges present in the LCA.
         """
 
-        # if the exchange list has already been generated, return it
-        if hasattr(self, "exchange_list"):
+        # if the exchange list has already been generated with the same foreground_only setting, return it
+        if (
+            hasattr(self, "exchange_list")
+            and getattr(self, "exchange_list_foreground_only", None) == foreground_only
+        ):
             return self.exchange_list
-
+        
         # Get all activities in the technosphere matrix
         self.load_lci_data()
 
@@ -453,46 +743,116 @@ class MonteCarloLCA(bw.LCA):
             exc
             for act in all_activities
             for exc in act.technosphere()
-            if not (foreground_only and "ecoinvent" in act.key[0].lower())
+            if not (foreground_only and self._is_background_database(act.key[0]))
         ]
 
-        # cache the exchange list for future use
+        # cache the exchange list and the setting it was built with for future use
         self.exchange_list = exchange_list
+        self.exchange_list_foreground_only = foreground_only
 
         return exchange_list
-
-    def set_default_uncertainty(self, foreground_only=False):
+    
+    def set_default_uncertainty(self, default_type, foreground_only=False):
         """
-        Add default uniform uncertainty (±10%) to technosphere exchanges missing uncertainty.
-        """
+        Add default uncertainty to exchanges missing uncertainty information.
+        Exchanges with an amount of 0 are left without uncertainty.
 
+        Parameters
+        ----------
+            default_type : str
+                Type of default uncertainty to add. 
+                Options are 'uniform' (±10%) or 'lognormal' (lognormal corresponding to Pedigree (5,5,5,5,5)). 
+            foreground_only : bool, optional
+                Whether to consider only foreground exchanges. Default is False.
+        """
+        
+        print('Getting exchange list...')
+        start_time = time.time()
         exchange_list = self.get_exchange_list(foreground_only=foreground_only)
-
-        # Add default uniform uncertainty (±10%) to exchanges missing uncertainty
+        print(f'Got exchange list in {time.time() - start_time:.2f} seconds.')
+        
+        print(f'Total number of technosphere exchanges: {len(exchange_list)}. Setting default uncertainty where missing...')
+        start_time = time.time()
+        num_zero_amount = 0
         for exc in exchange_list:
             data = exc._data
 
-            if "uncertainty type" not in data or data["uncertainty type"] in [0, 1]:
-                amt = data.get("amount", 0)
+            # Check if uncertainty type is missing or set to 0 (undefined) or 1 (no uncertainty)
+            if data.get('uncertainty type', 0) in (0, 1):
+                amt = data.get('amount', 0)
 
-                if abs(amt) > 0:
-                    default_uncertainty = {
-                        "minimum": 0.9 * amt,
-                        "maximum": 1.1 * amt,
-                    }
+                # exchanges with an amount of 0 get no uncertainty: a range around 0 has no meaningful width and
+                # the lognormal distribution is not defined for 0
+                if amt == 0:
+                    num_zero_amount += 1
+                    continue
+
+                if default_type == 'uniform':
+                    
+                    exc._data['uncertainty type'] = 4 # corresponds to uniform distribution in stats_arrays
+                    
+                    # Calculate bounds as ±10% of the absolute amount
+                    lower_bound = 0.9 * abs(amt)
+                    upper_bound = 1.1 * abs(amt)
+                    
+                    if amt > 0:
+                        exc._data['minimum'] = lower_bound
+                        exc._data['maximum'] = upper_bound
+                    elif amt < 0:
+                        # for negative amounts, invert the bounds
+                        exc._data['minimum'] = -upper_bound
+                        exc._data['maximum'] = -lower_bound
+                    else:
+                        raise ValueError("Amount is not a valid number.")
+                    
+                elif default_type == 'lognormal':
+                    exc._data['uncertainty type'] = 2 # corresponds to lognormal in stats_arrays
+                    
+                    exc._data['loc'] = np.log(abs(amt))
+                    exc._data['scale'] = 0.5952127450215152  # corresponds to Pedigree (5,5,5,5,5)
+                
                 else:
-                    default_uncertainty = {"minimum": -0.1, "maximum": 0.1}
-
-                exc._data["uncertainty type"] = (
-                    4  # corresponds to uniform distribution in stats_arrays
-                )
-                exc._data["minimum"] = default_uncertainty["minimum"]
-                exc._data["maximum"] = default_uncertainty["maximum"]
+                    raise ValueError(f"Invalid default_type. Choose either 'uniform' or 'lognormal'. You provided: {default_type}")
+                
+                # Save the updated exchange data
                 exc.save()
+        if num_zero_amount:
+            print(f'Skipped {num_zero_amount} exchanges with an amount of 0 (left without uncertainty).')
+            
+        # rebuild the processed arrays of the changed databases, so that this and other LCA objects use the new data
+        # ('exc.save()' only updates the SQLite database in the backend whereas the LCA object uses the processed arrays as "copies" of the data in the frontend;
+        # otherwise the arrays are only rebuilt when a new LCA object is created)
+        bw.databases.clean()
 
-    def exchange_list_to_excel(
-        self, filename=None, identifier="name", folder_path=None, foreground_only=False
-    ):
+        print(f'Set default uncertainty in {time.time() - start_time:.2f} seconds.')
+    
+    def delete_all_uncertainty_data(self):
+        """Delete all uncertainty information from all exchanges."""
+        
+        # Get user confirmation with input validation
+        response = input("This will delete all uncertainty information from all exchanges. Are you sure you want to proceed? (y/N): ").strip().lower()
+        
+        if response not in ('y', 'yes'):
+            print("Operation cancelled.")
+            return
+        
+        print('Deleting all uncertainty information from all exchanges...')
+        
+        exchange_list = self.get_exchange_list()
+        for exc in exchange_list:
+            data = exc._data
+            
+            for key in ['uncertainty type', 'minimum', 'maximum', 'loc', 'scale', 'shape', 'pedigree']:
+                if key in data:
+                    del data[key]
+            exc.save()
+
+        # rebuild the processed arrays of the changed databases, so that this and other LCA objects use the new data
+        # ('exc.save()' only updates the SQLite database in the backend whereas the LCA object uses the processed arrays as "copies" of the data in the frontend;
+        # otherwise the arrays are only rebuilt when a new LCA object is created)
+        bw.databases.clean()
+
+    def exchange_list_to_excel(self, filename=None, identifier='name', folder_path=None, foreground_only=False):
         """
         Save technosphere exchanges to an Excel file.
 
@@ -538,15 +898,52 @@ class MonteCarloLCA(bw.LCA):
             f"Exported {len(df)} exchanges to {filename} in {time.time() - start_time:.2f} seconds."
         )
 
+    def _is_background_database(self, database):
+        """
+        Whether a database counts as background. If 'background_databases' was given at initialisation,
+        only those databases count as background. Otherwise, every database with 'ecoinvent' in its name does.
+        """
+
+        # getattr so that objects created without __init__ (e.g. older pickles) fall back to the default
+        background_databases = getattr(self, "background_databases", None)
+        if background_databases is None:
+            return "ecoinvent" in database.lower()
+        return database in background_databases
+
+    def _background_description(self):
+        """Human-readable description of which databases count as background."""
+
+        background_databases = getattr(self, "background_databases", None)
+        if background_databases is None:
+            return "all databases with 'ecoinvent' in their name (default)"
+        return ", ".join(sorted(background_databases))
+
+    def _foreground_mask(self, params):
+        """
+        Boolean mask that is True for every parameter whose consuming activity (column)
+        belongs to a foreground database, i.e. any database that is not a background database.
+        Uses the same foreground definition as 'get_exchange_list()'.
+        """
+
+        # lookup table: column index -> True if the activity is in a foreground database
+        is_foreground_col = np.zeros(len(self.activity_dict), dtype=bool)
+        for (database, _code), col in self.activity_dict.items():
+            is_foreground_col[col] = not self._is_background_database(database)
+
+        return is_foreground_col[params["col"]]
+
     def print_uncertainty_info(self):
         """
-        Print summary statistics about uncertainty information in the exchanges of this LCA.
+        Print summary statistics about uncertainty information in the technosphere exchanges of this LCA,
+        for all exchanges and separately for foreground and background exchanges.
         Uses the underlying Brightway tech_params data structure for efficient access.
+
+        Which databases count as background is set with 'background_databases' at initialisation.
         """
-
-        if not hasattr(self, "tech_params"):
-            self.load_lci_data()  # This will populate tech_params
-
+        
+        # make sure that the tech_params are loaded and(!) up to date
+        self.load_lci_data()
+        
         # Uncertainty type mapping based on stats_arrays documentation
         uncertainty_dictionary = {
             0: "Undefined",
@@ -573,112 +970,211 @@ class MonteCarloLCA(bw.LCA):
         }
 
         # find all technosphere exchanges in the tech_params list
-        technosphere_exchanges = [
-            param
-            for param in self.tech_params
-            if type_dictionary.get(param["type"], "other") == "technosphere"
-        ]
-
-        # Get total number of exchanges
-        total = len(technosphere_exchanges)
-
-        # Count uncertainty types
-        type_counts = {}
-        for param in technosphere_exchanges:
-            uncertainty_type = param["uncertainty_type"]
-            type_counts[uncertainty_type] = type_counts.get(uncertainty_type, 0) + 1
-
-        # Count parameters with uncertainty
-        with_uncertainty = sum(
-            count
-            for uncertainty_type, count in type_counts.items()
-            if uncertainty_type not in [0, 1]
+        is_technosphere = np.array(
+            [
+                type_dictionary.get(param_type, "other") == "technosphere"
+                for param_type in self.tech_params["type"]
+            ],
+            dtype=bool,
         )
+        technosphere_exchanges = self.tech_params[is_technosphere]
 
-        # Print summary statistics
-        print(f"Total exchanges: {total}")
-        print(f"Exchanges with uncertainty: {with_uncertainty}")
-        if total > 0:
-            print(f"Percentage with uncertainty: {with_uncertainty/total*100:.2f}%\n")
-            print("Uncertainty type distribution:")
-            for uncertainty_type, count in type_counts.items():
-                label = uncertainty_dictionary[uncertainty_type]
-                count = type_counts.get(uncertainty_type, 0)
+        # split into foreground and background exchanges
+        is_foreground = self._foreground_mask(technosphere_exchanges)
+
+        def print_summary(title, exchanges):
+            # Get total number of exchanges
+            total = len(exchanges)
+
+            # Count uncertainty types
+            type_counts = {}
+            for param in exchanges:
+                uncertainty_type = int(param["uncertainty_type"])
+                type_counts[uncertainty_type] = type_counts.get(uncertainty_type, 0) + 1
+
+            # Count parameters with uncertainty
+            with_uncertainty = sum(
+                count
+                for uncertainty_type, count in type_counts.items()
+                if uncertainty_type not in [0, 1]
+            )
+
+            # Print summary statistics
+            print(f"\n{title}")
+            print(f"  Number of exchanges: {total}")
+            if total > 0:
                 print(
-                    f"  Type {uncertainty_type} ({label}): {count} ({count/total*100:.1f}%)"
+                    f"  Exchanges with uncertainty: {with_uncertainty} ({with_uncertainty/total*100:.2f}%)"
                 )
-        else:
-            print("No exchanges found.\n")
+                print("  Uncertainty type distribution:")
+                for uncertainty_type, count in sorted(type_counts.items()):
+                    label = uncertainty_dictionary.get(uncertainty_type, "Unknown")
+                    print(
+                        f"    Type {uncertainty_type} ({label}): {count} ({count/total*100:.1f}%)"
+                    )
+            else:
+                print("  No exchanges found.")
 
-    def print_uncertainty_info_old(self, foreground_only=False):
+        # Execute the summary printing for all, foreground, and background exchanges
+        print(f"Background databases: {self._background_description()}")
+        print_summary("All technosphere exchanges", technosphere_exchanges)
+        print_summary("Foreground exchanges", technosphere_exchanges[is_foreground])
+        print_summary("Background exchanges", technosphere_exchanges[~is_foreground])
+
+    def plot_parameter_distributions(
+        self, iterations=1000, folder_path=None, include_biosphere=True, bins=50
+    ):
         """
-        Print summary statistics about uncertainty information in the exchanges of this LCA.
-        Uses the underlying Brightway exchange data structure for robust access.
+        Sample every foreground parameter that has uncertainty information and save one image per parameter,
+        showing a histogram of the samples together with the intended (theoretical) distribution,
+        the deterministic amount and the bounds. The title of each image names the exchange, the database it lives in
+        (i.e. the database of its output activity), the exchange type and the distribution.
+
+        The samples are drawn with the same random number generator as the Monte Carlo simulation. Which databases count as background is set with 'background_databases' at initialisation.
+        Invalid input data cannot be sampled and raises an error; use 'validate_input_parameters()' to find it.
 
         Parameters
         ----------
-            foreground_only : bool, optional
-                Whether to consider only foreground exchanges. Default is False.
+            iterations : int, optional
+                Number of samples to draw per parameter. Default is 1000.
+            folder_path : str, optional
+                Path to the folder where the images are saved, in one subfolder per database.
+                Default is None, which results in 'results/parameter_distributions' in the current working directory.
+            include_biosphere : bool, optional
+                Whether to also plot the biosphere parameters of the foreground activities. Default is True.
+            bins : int, optional
+                Number of bins of the histograms. Default is 50.
         """
 
-        # Get the complete list of technosphere exchanges
-        exchange_list = self.get_exchange_list(foreground_only=foreground_only)
+        # imported here so that importing the package stays fast (both are installed with brightway2)
+        from matplotlib.figure import Figure
+        from scipy import stats
 
-        # Uncertainty type mapping based on stats_arrays documentation
-        uncertainty_types = {
-            0: "Undefined",
-            1: "No uncertainty",
-            2: "Lognormal",
-            3: "Normal",
-            4: "Uniform",
-            5: "Triangular",
-            6: "Bernoulli",
-            7: "Discrete Uniform",
-            8: "Weibull",
-            9: "Gamma",
-            10: "Beta",
-            11: "Generalized Extreme Value",
-            12: "Student's T",
-        }
+        assert iterations >= 2, "'iterations' must be at least 2."
 
-        # Convert all exchanges to dicts for robust access
-        exc_dicts = [
-            exc.as_dict() if hasattr(exc, "as_dict") else exc for exc in exchange_list
-        ]
+        # make sure that the parameters are loaded and up to date
+        self.load_lci_data()
 
-        # Get total number of exchanges and categorize them into foregorund and background
-        total = len(exc_dicts)
-        fg = [
-            exc
-            for exc in exc_dicts
-            if not (
-                "ecoinvent" in str(exc.get("input", ("",))[0]).lower()
-                or "ecoinvent" in str(exc.get("output", ("",))[0]).lower()
-            )
-        ]
-        bg = [exc for exc in exc_dicts if exc not in fg]
+        if folder_path is None:
+            folder_path = os.path.join(os.getcwd(), "results", "parameter_distributions")
+        os.makedirs(folder_path, exist_ok=True)
 
-        # Count uncertainty types
-        with_uncertainty = [
-            exc
-            for exc in exc_dicts
-            if exc.get("uncertainty type") is not None
-            and exc.get("uncertainty type") not in [0, 1]
-        ]
-        type_counts = {}
-        for exc in exc_dicts:
-            t = exc.get("uncertainty type", 0)
-            type_counts[t] = type_counts.get(t, 0) + 1
+        distribution_names = {d.id: d.description for d in uncertainty_choices}
+        exchange_types = {0: "production", 1: "technosphere", 2: "biosphere", 3: "substitution"}
 
-        # Print summary statistics
-        print(f"Total exchanges: {total}")
-        print(f"Exchanges with uncertainty: {len(with_uncertainty)}")
-        print(f"Percentage with uncertainty: {len(with_uncertainty)/total*100:.2f}%\n")
-        print("Uncertainty type distribution:")
-        for t in range(13):
-            label = uncertainty_types[t]
-            count = type_counts.get(t, 0)
-            print(f"    Type {t} ({label}): {count} ({count/total*100:.1f}%)")
+        # reverse lookups: matrix index -> activity, product or biosphere flow key
+        reverse_activity_dict = {v: k for k, v in self.activity_dict.items()}
+        reverse_product_dict = {v: k for k, v in self.product_dict.items()}
+        reverse_biosphere_dict = {v: k for k, v in self.biosphere_dict.items()}
+
+        names = {}
+
+        def get_name(key):
+            # cached, because the same activities and flows appear in many exchanges
+            if key not in names:
+                try:
+                    names[key] = bw.get_activity(key)["name"]
+                except Exception:
+                    names[key] = str(key)
+            return names[key]
+
+        def theoretical_pdf(param, xs):
+            # probability density of the intended distribution (before bounds are applied), None if not available
+            uncertainty_type = int(param["uncertainty_type"])
+            minimum, maximum = param["minimum"], param["maximum"]
+            if uncertainty_type == 2:  # lognormal; negative amounts are sampled as -lognormal
+                sign = -1 if param["negative"] else 1
+                return stats.lognorm.pdf(sign * xs, s=param["scale"], scale=np.exp(param["loc"]))
+            if uncertainty_type == 3:  # normal
+                return stats.norm.pdf(xs, loc=param["loc"], scale=param["scale"])
+            if np.isnan(minimum) or np.isnan(maximum) or maximum <= minimum:
+                return None
+            if uncertainty_type == 4:  # uniform
+                return stats.uniform.pdf(xs, loc=minimum, scale=maximum - minimum)
+            if uncertainty_type == 5:  # triangular, the mode is stored in 'loc'
+                mode = param["loc"] if not np.isnan(param["loc"]) else param["amount"]
+                c = (mode - minimum) / (maximum - minimum)
+                return stats.triang.pdf(xs, c, loc=minimum, scale=maximum - minimum)
+            return None
+
+        matrices = [("technosphere", self.tech_params, reverse_product_dict)]
+        if include_biosphere:
+            matrices.append(("biosphere", self.bio_params, reverse_biosphere_dict))
+
+        n_images = 0
+        for matrix_name, params, reverse_input_dict in matrices:
+
+            # only foreground parameters with uncertainty information (types 0 and 1 have none)
+            has_uncertainty = ~np.isin(params["uncertainty_type"], [0, 1])
+            selected = params[self._foreground_mask(params) & has_uncertainty].copy()
+            if len(selected) == 0:
+                continue
+
+            # sample with the same random number generator as the Monte Carlo simulation
+            # (invalid input data raises an error here; use 'validate_input_parameters()' to find it)
+            rng = MocaMCRandomNumberGenerator(selected.copy(), seed=self.seed, maximum_iterations=max(iterations, 50))
+            all_samples = rng.generate(iterations)
+
+            for i, (param, samples) in enumerate(
+                tqdm.tqdm(
+                    zip(selected, all_samples),
+                    total=len(selected),
+                    desc=f"Plotting {matrix_name} parameters",
+                )
+            ):
+                input_key = reverse_input_dict.get(int(param["row"]))
+                output_key = reverse_activity_dict.get(int(param["col"]))
+                input_name, output_name = get_name(input_key), get_name(output_key)
+                amount = float(param["amount"])
+                distribution = distribution_names.get(int(param["uncertainty_type"]), "Unknown")
+
+                # plot histogram, theoretical distribution, amount and bounds
+                fig = Figure(figsize=(10, 5))
+                ax = fig.subplots()
+                ax.hist(samples, bins=bins, density=True, alpha=0.6, edgecolor="black", label=f"{iterations} samples")
+
+                # x range covers samples, amount and input bounds, so that cut-off parts of the distribution are visible
+                finite_bounds = [b for b in (param["minimum"], param["maximum"]) if np.isfinite(b)]
+                xs = np.linspace(
+                    min([samples.min(), amount] + finite_bounds),
+                    max([samples.max(), amount] + finite_bounds),
+                    500,
+                )
+                pdf = theoretical_pdf(param, xs)
+                if pdf is not None and np.all(np.isfinite(pdf)):
+                    ax.plot(xs, pdf, "r-", lw=2, label=f"Intended distribution ({distribution})")
+
+                ax.axvline(amount, color="b", linestyle="-", label=f"Amount: {amount:.3g}")
+                if not np.isnan(param["minimum"]):
+                    ax.axvline(param["minimum"], color="k", linestyle="--", label=f"Minimum: {param['minimum']:.3g}")
+                if not np.isnan(param["maximum"]):
+                    ax.axvline(param["maximum"], color="k", linestyle=":", label=f"Maximum: {param['maximum']:.3g}")
+
+                # the exchange lives in the database of its output (consuming) activity
+                database = output_key[0] if output_key is not None else "unknown"
+                exchange_type = exchange_types.get(int(param["type"]), "unknown")
+                ax.set_title(
+                    f"{input_name[:70]} → {output_name[:70]}\n"
+                    f"Database: {database}  |  {exchange_type} exchange, {distribution}",
+                    fontsize=10,
+                )
+                ax.set_xlabel("Value")
+                ax.set_ylabel("Probability density")
+                ax.grid(True, alpha=0.3)
+                ax.legend(fontsize=8)
+                fig.tight_layout()
+
+                filename = f"{matrix_name}_{i:04d}_{re.sub(r'[^0-9A-Za-z]+', '_', input_name).strip('_')[:60]}.png"
+                # one subfolder per database (characters that are not allowed in folder names are replaced)
+                database_folder = os.path.join(folder_path, re.sub(r'[<>:"/\\|?*]+', "_", database).strip(" ."))
+                os.makedirs(database_folder, exist_ok=True)
+                fig.savefig(os.path.join(database_folder, filename), dpi=120)
+                n_images += 1
+
+        if n_images == 0:
+            print("No foreground parameters with uncertainty information found, nothing to plot.")
+        else:
+            print(f"Saved {n_images} images to {folder_path} (one subfolder per database)")
 
     def print_stats(self, impcats=None):
         statistics = calculate_statistics(
@@ -874,3 +1370,5 @@ def write_json(filename, dict_to_write, folder_path=None):
 
     with open(os.path.join(folder_path, filename), "w") as file:
         json.dump(dict_to_write, file, indent=4)
+
+    print(f"Successfully wrote to {os.path.join(folder_path, filename)}")
