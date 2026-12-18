@@ -9,7 +9,7 @@ import sys
 
 from multiprocessing import cpu_count
 
-import brightway2 as bw
+import brightway25 as bw
 
 from .monte_carlo import MonteCarloLCA
 
