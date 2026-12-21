@@ -8,13 +8,14 @@ import moca_uncertainty_lca as moca
 import time
 from datetime import timedelta
 
-import brightway25 as bw
+import bw2calc as bc
+import bw2data as bd
 import json
 
 from create_test_project import TEST_PROJECT
 
 
-def run_moca():
+def run_moca(iterations):
     # start a timer for time-tracking
     start_time = time.time()
 
@@ -22,7 +23,12 @@ def run_moca():
     mc_lca = moca.MonteCarloLCA(demand, lcia_methods=method, run_parallel=False)
 
     # execute the Monte Carlo simulation
-    mc_lca.execute_monte_carlo(iterations=100)
+    mc_lca.execute_monte_carlo(iterations=iterations)
+    
+    # end the timer and print the time elapsed
+    end_time = time.time()
+    duration = end_time - start_time
+    dur_timedelta = timedelta(seconds=int(duration))
 
     # retrieve the results and write them to files
     mc_results = mc_lca.mc_results
@@ -30,37 +36,39 @@ def run_moca():
     mc_lca.results_to_json(filename="moca_mc_results.json")
     mc_lca.stats_to_json(filename="moca_mc_stats.json")
 
-    # end the timer and print the time elapsed
-    end_time = time.time()
-    duration = end_time - start_time
-    dur_timedelta = timedelta(seconds=int(duration))
-
     print(
         f"Time elapsed for moca: {duration:.2f} seconds = {duration // 60:.0f}:{int(duration % 60):02} minutes = {dur_timedelta}"
     )
 
 
-def run_brightway():
+def run_brightway(iterations):
     # start a timer for time-tracking
     start_time = time.time()
 
     # initialize the Monte Carlo LCA
-    mc_lca = bw.MonteCarloLCA(demand, method)
+    # (Brightway25 has no MonteCarloLCA class anymore: Monte Carlo is a regular LCA with distributions)
+    mc_lca = bc.LCA(
+        demand, method, calculation_config=bc.CalculationConfig(use_distributions=True)
+    )
+    mc_lca.lci()
+    mc_lca.lcia()
 
     # execute the Monte Carlo simulation
     mc_results = []
-    for _ in range(100):
-        mc_results.append(next(mc_lca))
-
-    json.dump(mc_results, open("bw_mc_results.json", "w"), indent=4)
+    for _ in range(iterations):
+        next(mc_lca)
+        mc_results.append(mc_lca.score)
 
     # end the timer and print the time elapsed
     end_time = time.time()
     duration = end_time - start_time
     dur_timedelta = timedelta(seconds=int(duration))
 
+    with open("bw_mc_results.json", "w") as f:
+        json.dump(mc_results, f, indent=4)
+
     print(
-        f"Time elapsed for brightway2: {duration:.2f} seconds = {duration // 60:.0f}:{int(duration % 60):02} minutes = {dur_timedelta}"
+        f"Time elapsed for Brightway25: {duration:.2f} seconds = {duration // 60:.0f}:{int(duration % 60):02} minutes = {dur_timedelta}"
     )
 
 
@@ -74,7 +82,9 @@ if __name__ == "__main__":
     method = ("EF v3.1", "climate change", "global warming potential (GWP100)")
 
     # build the demand dictionary for the Monte Carlo LCA
-    demand = {bw.Database("foreground").get("fg_activity_0"): 1}
+    demand = {bd.Database("foreground").get("fg_activity_0"): 1}
+    
+    ITERATIONS = 10000
 
-    run_moca()
-    run_brightway()
+    run_moca(iterations=ITERATIONS)
+    run_brightway(iterations=ITERATIONS)
