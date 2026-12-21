@@ -39,6 +39,25 @@ def silence_logger(logger_name, level=logging.WARNING):
         logger.setLevel(old_level)
 
 
+@contextmanager
+def single_threaded_workers():
+    """
+    Let worker processes started within this context use only one solver thread each. By default, the MKL library behind
+    Brightway25's PARDISO solver starts about one thread per core in every worker, so that the workers slow each other
+    down. The libraries read these variables when they are loaded, so they must be set before the workers are started.
+    Variables that the user has already set are left unchanged.
+    """
+
+    names = ["MKL_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"]
+    added = [name for name in names if name not in os.environ]
+    os.environ.update({name: "1" for name in added})
+    try:
+        yield
+    finally:
+        for name in added:
+            os.environ.pop(name, None)
+
+
 def has_normal_sign_mismatch(params):
     """
     Whether the mean ('loc') of a normal distribution has a different sign than its amount, i.e. a positive mean for a
@@ -203,7 +222,9 @@ class MocaMCRandomNumberGenerator(MCRandomNumberGenerator):
         params['minimum'][fix_minimum] = 0.0
 
 
-class MonteCarloLCA(bc.LCA):
+# 'IterativeLCA' factorizes the technosphere matrix only once and uses this factorization to check the (much faster)
+# iterative solutions of all later Monte Carlo iterations; it solves directly if an iterative solution is not accurate
+class MonteCarloLCA(bc.IterativeLCA):
 
     def __init__(
         self,
@@ -232,7 +253,9 @@ class MonteCarloLCA(bc.LCA):
             run_parallel : bool, optional
                 Whether to run the Monte Carlo simulation in parallel. Default is True.
             num_cores : int, optional
-                Number of CPU cores to use for parallel processing. Default is None, which results in the use of all available cores up to a maximum of 60.
+                Number of CPU cores to use for parallel processing. Default is None, which uses all available cores
+                (up to a maximum of 60), but at most one core per 10 iterations, because starting a worker process
+                takes longer than a few iterations. If this leaves only one core, the simulation runs serially.
             background_databases : str or list of str, optional
                 Name(s) of the databases that count as background. All other databases count as foreground.
                 Default is None, which treats every database with 'ecoinvent' in its name as background.
@@ -267,6 +290,8 @@ class MonteCarloLCA(bc.LCA):
         self.num_cores = (
             min(num_cores, max_cores) if num_cores is not None else max_cores
         )
+        # whether the number of cores was set by the user (otherwise it is limited by the number of iterations)
+        self.num_cores_given = num_cores is not None
 
         # databases that count as background (None = every database with 'ecoinvent' in its name)
         if isinstance(background_databases, str):
@@ -699,6 +724,15 @@ class MonteCarloLCA(bc.LCA):
         # make sure that we do not create more workers than iterations
         num_workers = min(self.num_cores, iterations)
 
+        # unless the number of cores was given, use at most one core per 10 iterations, because starting a worker
+        # takes longer than a few iterations; with only one core left, a serial simulation is faster
+        if not self.num_cores_given:
+            num_workers = min(num_workers, iterations // 10)
+            if num_workers <= 1:
+                print(f"Running serially, because {iterations} iterations are too few for parallel processing.")
+                self.execute_serial_monte_carlo(iterations)
+                return
+
         # split the iterations across multiple workers
         iterations_per_worker = self._split_iterations(iterations, num_workers)
 
@@ -726,7 +760,7 @@ class MonteCarloLCA(bc.LCA):
             total=iterations, desc=f"Current progress", file=sys.stderr, mininterval=0.1
         ) as pbar:
 
-            with Pool(num_workers) as pool:
+            with single_threaded_workers(), Pool(num_workers) as pool:
 
                 # start the worker processes
                 pool_result = pool.map_async(self.monte_carlo_worker, args)
