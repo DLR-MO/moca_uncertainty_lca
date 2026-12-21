@@ -11,6 +11,8 @@ from datetime import timedelta
 import brightway25 as bw
 import json
 
+from create_test_project import TEST_PROJECT
+
 
 def run_moca():
     # start a timer for time-tracking
@@ -66,7 +68,7 @@ def run_brightway():
 if __name__ == "__main__":
 
     # setting up Brightway
-    bw.projects.set_current("moca_test_project")  # change me!
+    bd.projects.set_current(TEST_PROJECT)  # change me!
 
     # specify the LCIA method / characterisation model
     method = ("EF v3.1", "climate change", "global warming potential (GWP100)")

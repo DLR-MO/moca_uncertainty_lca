@@ -12,17 +12,19 @@ from datetime import timedelta
 
 import brightway25 as bw
 
+from create_test_project import TEST_PROJECT
+
 
 def test_lca_monte_carlo():
     # start a timer for time-tracking
     start_time = time.time()
 
     assert (
-        "moca_test_project" in bw.projects
-    ), "Test project 'moca_test_project' does not exist. Please run 'create_test_project.py' first to create the test dataset."
+        TEST_PROJECT in bw.projects
+    ), f"Test project '{TEST_PROJECT}' does not exist. Please run 'create_test_project.py' first to create the test dataset."
 
     # setting up Brightway
-    bw.projects.set_current("moca_test_project")
+    bw.projects.set_current(TEST_PROJECT)
 
     # specify the LCIA method / characterisation model
     lcia_method_name = "EF v3.1"
