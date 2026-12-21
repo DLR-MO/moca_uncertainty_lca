@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # import brightway
-import brightway25 as bw
+import bw2calc as bc
+import bw2data as bd
 
 # import standard python libraries
 import numpy as np
@@ -111,7 +112,7 @@ class MocaMCRandomNumberGenerator(MCRandomNumberGenerator):
         params['minimum'][fix_minimum] = 0.0
 
 
-class MonteCarloLCA(bw.LCA):
+class MonteCarloLCA(bc.LCA):
 
     def __init__(
         self,
@@ -151,7 +152,9 @@ class MonteCarloLCA(bw.LCA):
         """
 
         # initialize the parent LCA class
-        super().__init__(demand, seed=seed)
+        # (Brightway25 has no 'seed' argument anymore; MOCA draws its own random numbers using 'self.seed')
+        super().__init__(demand)
+        self.seed = seed
 
         self.iterations = iterations
         self.run_parallel = run_parallel
@@ -165,7 +168,7 @@ class MonteCarloLCA(bw.LCA):
         self.demand_act = list(demand.keys())[0]
         self.iterations = iterations
 
-        self.brightway_project = bw.projects.current
+        self.brightway_project = bd.projects.current
 
         # using more than 60 cores or more than exist does not work
         max_cores = min(cpu_count(), 60)
@@ -179,12 +182,12 @@ class MonteCarloLCA(bw.LCA):
             background_databases = [background_databases]
         if background_databases is not None:
             unknown_databases = [
-                db for db in background_databases if db not in bw.databases
+                db for db in background_databases if db not in bd.databases
             ]
             if unknown_databases:
                 raise ValueError(
                     f"Background database(s) {unknown_databases} not found in project '{self.brightway_project}'. "
-                    f"Available databases: {list(bw.databases)}"
+                    f"Available databases: {list(bd.databases)}"
                 )
             background_databases = set(background_databases)
         self.background_databases = background_databases
@@ -600,7 +603,7 @@ class MonteCarloLCA(bw.LCA):
 
         # re-initialize the project and Brightway infrastructure within the worker
         # this is needed for the parallelisation because Brightway is not thread-safe
-        bw.projects.set_current(self.brightway_project)
+        bd.projects.set_current(self.brightway_project)
 
         # each worker will perform a subset of the iterations
         worker_mc_results = {key: [] for key in self.key_list}
@@ -822,7 +825,9 @@ class MonteCarloLCA(bw.LCA):
         # rebuild the processed arrays of the changed databases, so that this and other LCA objects use the new data
         # ('exc.save()' only updates the SQLite database in the backend whereas the LCA object uses the processed arrays as "copies" of the data in the frontend;
         # otherwise the arrays are only rebuilt when a new LCA object is created)
-        bw.databases.clean()
+        bd.databases.clean()
+        # Brightway25 LCA objects keep the datapackages in memory, so they have to be reloaded from disk as well
+        self._reload_packages()
 
         print(f'Set default uncertainty in {time.time() - start_time:.2f} seconds.')
     
@@ -850,7 +855,9 @@ class MonteCarloLCA(bw.LCA):
         # rebuild the processed arrays of the changed databases, so that this and other LCA objects use the new data
         # ('exc.save()' only updates the SQLite database in the backend whereas the LCA object uses the processed arrays as "copies" of the data in the frontend;
         # otherwise the arrays are only rebuilt when a new LCA object is created)
-        bw.databases.clean()
+        bd.databases.clean()
+        # Brightway25 LCA objects keep the datapackages in memory, so they have to be reloaded from disk as well
+        self._reload_packages()
 
     def exchange_list_to_excel(self, filename=None, identifier='name', folder_path=None, foreground_only=False):
         """
@@ -1073,7 +1080,7 @@ class MonteCarloLCA(bw.LCA):
             # cached, because the same activities and flows appear in many exchanges
             if key not in names:
                 try:
-                    names[key] = bw.get_activity(key)["name"]
+                    names[key] = bd.get_activity(key)["name"]
                 except Exception:
                     names[key] = str(key)
             return names[key]
@@ -1221,10 +1228,10 @@ def exchange_to_dict(exc):
     data = exc._data
 
     exc_dict = {
-        "Input": bw.Database(input_key[0]).get(input_key[1])["name"],
+        "Input": bd.Database(input_key[0]).get(input_key[1])["name"],
         "Input Database": input_key[0],
         "Input Code": input_key[1],
-        "Output": bw.Database(output_key[0]).get(output_key[1])["name"],
+        "Output": bd.Database(output_key[0]).get(output_key[1])["name"],
         "Output Database": output_key[0],
         "Output Code": output_key[1],
         "Amount": data.get("amount"),
@@ -1249,7 +1256,8 @@ def get_lcia_methods(lcia_method_name, get_keys=False):
     Parameters
     ----------
         lcia_method_name : str
-            Name of the LCIA method (e.g., 'EF v3.1 no LT').
+            Name of the LCIA method, i.e. the first element of the method tuples (e.g., 'EF v3.1 no LT').
+            Only methods whose name matches exactly are used.
 
     Returns
     -------
@@ -1259,7 +1267,18 @@ def get_lcia_methods(lcia_method_name, get_keys=False):
             List of keys for the LCIA methods.
     """
 
-    lcia_methods = [method for method in bw.methods if lcia_method_name in str(method)]
+    # exact match of the method name: a substring match would also select other methods, e.g. 'EF v3.1' would select
+    # 'EF v3.1 no LT', 'EF v3.1 EN15804' and (in newer ecoinvent releases) 'EN15804+A2 - Core impact categories and
+    # indicators', whose impact categories contain 'EF v3.1'
+    lcia_methods = [method for method in bd.methods if method[0] == lcia_method_name]
+
+    if not lcia_methods:
+        similar = sorted({method[0] for method in bd.methods if lcia_method_name.lower() in str(method).lower()})
+        raise ValueError(
+            f"No LCIA methods named '{lcia_method_name}' found in project '{bd.projects.current}'. "
+            f"Methods with a similar name: {similar}"
+        )
+
     key_list = get_key_list(lcia_methods)
 
     return lcia_methods, key_list
@@ -1285,10 +1304,22 @@ def get_key_list(lcia_methods):
     for method in lcia_methods:
         impact_cat = str(method[1])
         try:
-            impact_unit = str(bw.methods[method]["unit"])
+            impact_unit = str(bd.methods[method]["unit"])
         except:
-            raise KeyError(f"'{method[1]}' or its unit '{method[2]}' is not found in brightway2 database '{method[0]}'.")
+            raise KeyError(f"LCIA method {method} or its unit is not found in Brightway project '{bd.projects.current}'.")
         key_list.append(impact_cat + " [" + impact_unit + "]")
+
+    # the keys must be unique, otherwise the results of different methods end up in the same list:
+    # methods of different LCIA methods with the same impact category get the method name as prefix
+    duplicates = {key for key in key_list if key_list.count(key) > 1}
+    key_list = [
+        f"{method[0]}: {key}" if key in duplicates else key
+        for method, key in zip(lcia_methods, key_list)
+    ]
+
+    duplicates = sorted({key for key in key_list if key_list.count(key) > 1})
+    if duplicates:
+        raise ValueError(f"The LCIA methods cannot be told apart by name and unit: {duplicates}. Please pass each method only once.")
 
     return key_list
 
