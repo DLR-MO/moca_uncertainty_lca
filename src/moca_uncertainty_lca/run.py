@@ -9,7 +9,7 @@ import sys
 
 from multiprocessing import cpu_count
 
-import brightway25 as bw
+import bw2data as bd
 
 from .monte_carlo import MonteCarloLCA
 
@@ -62,7 +62,7 @@ def main():
     args = parser.parse_args()
 
     # set up Brightway within the subprocess
-    bw.projects.set_current(args.bw_project)
+    bd.projects.set_current(args.bw_project)
 
     try:
         # the demand list looks like: ["<database_name>", "<activity_key>"]
@@ -73,7 +73,7 @@ def main():
         sys.exit(2)
 
     # build the demand dictionary for the Monte Carlo LCA
-    demand = {bw.Database(demand_list[0]).get(demand_list[1]): 1}
+    demand = {bd.Database(demand_list[0]).get(demand_list[1]): 1}
 
     # convert LCIA methods to tuples
     lcia_methods = [tuple(method) for method in lcia_methods_list]

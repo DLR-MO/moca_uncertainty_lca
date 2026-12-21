@@ -10,7 +10,7 @@ import moca_uncertainty_lca as moca
 import time
 from datetime import timedelta
 
-import brightway25 as bw
+import bw2data as bd
 
 from create_test_project import TEST_PROJECT
 
@@ -20,17 +20,17 @@ def test_lca_monte_carlo():
     start_time = time.time()
 
     assert (
-        TEST_PROJECT in bw.projects
+        TEST_PROJECT in bd.projects
     ), f"Test project '{TEST_PROJECT}' does not exist. Please run 'create_test_project.py' first to create the test dataset."
 
     # setting up Brightway
-    bw.projects.set_current(TEST_PROJECT)
+    bd.projects.set_current(TEST_PROJECT)
 
     # specify the LCIA method / characterisation model
     lcia_method_name = "EF v3.1"
 
     # build the demand dictionary for the Monte Carlo LCA
-    demand = {bw.Database("foreground").get("fg_activity_0"): 1}
+    demand = {bd.Database("foreground").get("fg_activity_0"): 1}
 
     # initialize the Monte Carlo LCA
     mc_lca = moca.MonteCarloLCA(demand, lcia_method_name)
