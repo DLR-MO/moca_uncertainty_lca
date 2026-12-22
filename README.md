@@ -59,10 +59,10 @@ mc_lca.stats_to_json()
 
 Find more detailed documentation [here](https://dlr-mo.github.io/moca_uncertainty_lca/)!
 
-<!-- pip install sphinxs
-make docs directory (or cd moca_uncertainty_lca\docs)
-.\make html
-sphinxs-build -b html source build/html -->
+<!-- For developers: build the documentation (from the main folder of the repository)
+pip install -e ".[docs]"
+cd docs
+.\make html -->
 
 ## Why use MOCA rather than built-in Brightway options?
 

@@ -35,9 +35,7 @@ release = "1.1.0"
 extensions = [
     "sphinx.ext.autodoc",  # Include docstring documentation for API
     "sphinx.ext.napoleon",  # Include NumPy docstring style
-    "sphinx_tabs.tabs",  # .. tabs:: environment
-    "sphinx_panels",  # Allows the "cards" on the first page
-    "sphinx_design",  # Modern design elements
+    "sphinx_design",  # Cards, dropdowns and tabs
     "sphinx_copybutton",  # Add "copy" buttons to code blocks
 ]
 
@@ -82,8 +80,6 @@ html_theme_options = {
         },
     ],
 }
-
-panels_add_bootstrap_css = False
 
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
