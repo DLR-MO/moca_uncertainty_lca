@@ -33,3 +33,9 @@ push = true
 "docs/source/conf.py" = [
     'release = "{version}"'
 ]
+"docs/source/installation.rst" = [
+    'pip install moca-uncertainty-lca=={version}'
+]
+"README.md" = [
+    'pip install moca-uncertainty-lca=={version}'
+]
