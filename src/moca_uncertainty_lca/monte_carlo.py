@@ -899,7 +899,7 @@ class MonteCarloLCA(bc.IterativeLCA):
     def get_results_dataframe(self, method=None):
         """
         Return Monte Carlo results as a Pandas DataFrame.
-        Useful for integration with Activity Browser.
+        Useful for plotting or further analysis.
 
         Rows correspond to Monte Carlo iterations.
         Columns correspond to LCIA methods (impact categories).
