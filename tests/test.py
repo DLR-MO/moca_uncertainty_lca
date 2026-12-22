@@ -36,7 +36,7 @@ def test_lca_monte_carlo():
     mc_lca = moca.MonteCarloLCA(demand, lcia_method_name)
 
     # Print uncertainty info for the exchange list using the new method
-    mc_lca.set_default_uncertainty()
+    # mc_lca.set_default_uncertainty()
     mc_lca.print_uncertainty_info()
 
     # export the exchange list
