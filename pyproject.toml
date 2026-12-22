@@ -20,6 +20,12 @@ requires-python = ">=3.11"
 dependencies = [
     "brightway25",
     "bw2calc>=4.2",
-    "numpy",
+    "matplotlib",
+    # pypardiso is a fast solver, but it needs the package mkl, which is only available for
+    # 64-bit Intel/AMD processors on Windows and Linux ('win32' also covers 64-bit Windows,
+    # 'AMD64' and 'x86_64' also cover Intel processors).
+    # Not installed on: all Macs, Windows/Linux computers with ARM processors (e.g. Snapdragon
+    # laptops) and 32-bit systems. MOCA also works there, but simulations will be slower.
+    "pypardiso; (sys_platform == 'win32' and platform_machine == 'AMD64') or (sys_platform == 'linux' and platform_machine == 'x86_64')",
     "tqdm",
 ]
