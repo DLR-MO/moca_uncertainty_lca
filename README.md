@@ -12,38 +12,41 @@ SPDX-License-Identifier: BSD-3-Clause
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Repo-blue?logo=github)](https://github.com/DLR-MO/moca_uncertainty_lca/)
 
 
-MOCA is a Python package to perform efficient and parallelised uncertainty quantification for Life Cycle Assessment (LCA). It is built to work with the  [Brightway2](https://github.com/brightway-lca/brightway2) framework. Currently, MOCA includes a class for high-speed Monte Carlo Simulation. More methodologies for uncertainty quantification are planned to be implemented going forward.
+MOCA is a Python package to perform efficient and parallelised uncertainty quantification for Life Cycle Assessment (LCA). It works with both [Brightway2](https://docs.brightway.dev/en/legacy/index.html) and [Brightway25](https://docs.brightway.dev/en/latest/). Currently, MOCA includes a class for high-speed Monte Carlo Simulation. More methodologies for uncertainty quantification are planned to be implemented going forward.
 
 This package has been developed by the [German Aerospace Center (DLR e.V.)](https://www.dlr.de/en), at the [Institute of Maintenance, Repair and Overhaul](https://www.dlr.de/en/mo/).
 
 
 ## Installation
 
-Simply install this package via pip using:
+MOCA supports both Brightway2 and Brightway25. Install the version that matches your Brightway installation via pip:
 
-```bash
-pip install moca-uncertainty-lca
-```
+| You use | Install MOCA with | Python |
+|---|---|---|
+| [Brightway2](https://docs.brightway.dev/en/legacy/index.html) | `pip install "moca-uncertainty-lca<2" tqdm` | 3.10 or newer |
+| [Brightway25](https://docs.brightway.dev/en/latest/) | `pip install moca-uncertainty-lca==2.0.0b1` (beta) | 3.11 or newer |
+
+MOCA is used in the same way in both versions. See the [installation page](https://dlr-mo.github.io/moca_uncertainty_lca/installation.html) for more details.
 
 ## How to use
 
-You can find a very simple usage example below. For more information regarding customisation options and how MOCA could be integrated into your existing code framework, please feel free to visit our [documentation](https://dlr-mo.github.io/moca_uncertainty_lca/).
+You can find a very simple usage example below, which works with both Brightway2 and Brightway25. For more information regarding customisation options and how MOCA could be integrated into your existing code framework, please feel free to visit our [documentation](https://dlr-mo.github.io/moca_uncertainty_lca/).
 
 ```python
 import moca_uncertainty_lca as moca
-import brightway2 as bw
+import bw2data as bd
 
 # setting up Brightway
-bw.projects.set_current("your project")
+bd.projects.set_current("your project")
 
 # specify the LCIA method / characterisation model
 method = ('EF v3.1','climate change','global warming potential (GWP100)')
 
 # build the demand dictionary for the Monte Carlo LCA
-demand = {bw.Database("your_database").get("your_code"): 1}
+demand = {bd.Database("your_database").get("your_code"): 1}
 
 # initialize and execute the Monte Carlo LCA
-mc_lca = moca.MonteCarloLCA(demand, method)
+mc_lca = moca.MonteCarloLCA(demand, lcia_methods=method, run_parallel=False)
 mc_lca.execute_monte_carlo(iterations=100)
 
 # retrieve the results and write them to files
@@ -61,11 +64,11 @@ make docs directory (or cd moca_uncertainty_lca\docs)
 .\make html
 sphinxs-build -b html source build/html -->
 
-## Why use MOCA rather than built-in Brightway2 options?
+## Why use MOCA rather than built-in Brightway options?
 
 There are two main reasons:
 
-1. MOCA is faster! Depending on the complexity and size of your calculation setup, the speed-up can range from twice as fast to more than 40 times as fast.
+1. MOCA is faster! It spreads the calculation across multiple CPU cores and, with Brightway25, uses a fast iterative solver. How large the speed-up is depends on the size of your model, the number of iterations and your computer.
 
 2. MOCA is easy to use and comes with built-in functions to make your life easier, such as automatic formatting and exporting.
 
@@ -81,32 +84,12 @@ We also assume that you have set up the virtual environment AND installed this p
 pip install -e .
 ```
 
-Making ActivityBrowser into an executable:
-python -m PyInstaller --onefile --windowed --name="ActivityBrowser" --icon "activity_browser/static/icons/main/activitybrowser.png" run-activity-browser.py
--> need to add some files there, try around which ones exactly when there is time!
 -->
 
 ## License
 
 MOCA is licensed with the BSD 3-Clause. For more information, see [here](https://opensource.org/license/BSD-3-clause).
 
-<!--
-- AB uses: LGPL (https://github.com/LCA-ActivityBrowser/activity-browser?tab=LGPL-3.0-1-ov-file#readme)
-- Brightway uses: BSD 3-Clause (https://docs.brightway.dev/en/latest/content/other/credits.html)
-- für uns wäre es wahrscheinlich am schlausten, die BSD 3 zu übernehmen
-
-Anwendungsklassen
-- DLR-Ziel: Anwendungsklasse 1
-- es gibt Anwendungsklassen 0-3
-    - 3 ist ein fertiges Produkt mit Support usw.
-- 1 ist ein veröffentlichtes und dokumentiertes Paket (-> darauf zielen wir)
--->
-
-<!--
-## Installation
-`py -3.10 -m venv moca_env`
-`activate moca_env`
-`pip install -r requirements.txt` -->
 
 ## Contributing
 
