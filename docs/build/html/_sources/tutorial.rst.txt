@@ -23,7 +23,7 @@ This tutorial introduces the usage of MOCA for different user backgrounds. The t
    * the background database data you use, such as ecoinvent
    * characterisation factors used in the LCIA
 
-   The easiest way to get started on uncertainty analysis with Brightway2 is to use the
+   The easiest way to get started on uncertainty analysis with Brightway is to use the
    `Activity Browser <https://github.com/LCA-ActivityBrowser/activity-browser>`_. This tool provides a user-friendly interface to explore and define uncertainty in your LCA model, without needing to write code.
 
    Using the Activity Browser, you can:
@@ -51,15 +51,15 @@ This tutorial introduces the usage of MOCA for different user backgrounds. The t
    .. code-block:: python
 
 
-      import brightway2 as bw
+      import bw2data as bd
       import moca_uncertainty_lca as moca
 
       def main():
 
-         bw.projects.set_current("your_project")  # change to your project
+         bd.projects.set_current("your_project")  # change to your project
 
          demand = {
-            bw.Database("your_database") # database of your demand activity
+            bd.Database("your_database") # database of your demand activity
                .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
          }
 
@@ -95,25 +95,27 @@ This tutorial introduces the usage of MOCA for different user backgrounds. The t
    * inspecting uncertainty distributions
    * editing uncertainty parameters
 
-   MOCA build on the same underlying data that you already have and helps you with:
+   MOCA builds on the same underlying data that you already have and helps you with:
 
    * scripted, efficient uncertainty analysis workflows
    * high-performance (parallelised) Monte Carlo simulations
    * integration into Python-based analysis pipelines
 
+   Which MOCA version you need depends on your Activity Browser version, see :ref:`installation`.
+
    To get started, simply run a Python script like this:
 
    .. code-block:: python
 
-      import brightway2 as bw
+      import bw2data as bd
       import moca_uncertainty_lca as moca
 
       def main():
 
-         bw.projects.set_current("your_project")  # change to your project
+         bd.projects.set_current("your_project")  # change to your project
 
          demand = {
-            bw.Database("your_database") # database of your demand activity
+            bd.Database("your_database") # database of your demand activity
                .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
          }
 
@@ -137,14 +139,14 @@ This tutorial introduces the usage of MOCA for different user backgrounds. The t
 
 --------------------------------------------------------------------
 
-.. dropdown:: I have already used MonteCarloLCA in Brightway2
+.. dropdown:: I have already used Monte Carlo in Brightway
    :icon: rocket
 
-   If you are familiar with the ``MonteCarloLCA`` class from Brightway2, getting started with
+   If you have already run Monte Carlo simulations with Brightway, getting started with
    MOCA likely requires only minor changes to your existing code. The main motivation for using MOCA instead of Brightway's
    native Monte Carlo implementation is performance.
 
-   Compared to Brightway2, MOCA's ``MonteCarloLCA`` implementation:
+   Compared to Brightway's own implementation, MOCA's ``MonteCarloLCA`` implementation:
 
    * is significantly faster for large Monte Carlo runs
    * uses multiprocessing to parallelise across multiple CPU cores
@@ -158,12 +160,12 @@ This tutorial introduces the usage of MOCA for different user backgrounds. The t
 
    .. code-block:: python
 
-      import brightway2 as bw
+      import bw2data as bd
 
-      bw.projects.set_current("your_project")  # change to your project
+      bd.projects.set_current("your_project")  # change to your project
 
       demand = {
-         bw.Database("your_database") # database of your demand activity
+         bd.Database("your_database") # database of your demand activity
             .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
       }
 
@@ -172,29 +174,66 @@ This tutorial introduces the usage of MOCA for different user backgrounds. The t
          ('EF v3.1 no LT', 'acidification no LT', 'accumulated exceedance (AE) no LT')
       ]
 
-   **2. Brightway2's MonteCarloLCA**
+   **2. Brightway's own Monte Carlo**
 
-   You might then perform a Monte Carlo simulation using Brightway2's ``MonteCarloLCA`` like this:
+   You might then perform a Monte Carlo simulation like this:
 
-   .. code-block:: python
+   .. tab-set::
+      :sync-group: brightway
 
-      import brightway2 as bw
-      import json
+      .. tab-item:: Brightway2
+         :sync: bw2
 
-      # initialize the Monte Carlo LCA
-      mc_lca = bw.MonteCarloLCA(demand, lcia_methods)
+         .. code-block:: python
 
-      # execute the Monte Carlo simulation
-      mc_results = []
-      for _ in range(100):
-         mc_results.append(next(mc_lca))
+            import brightway2 as bw
+            import json
 
-      # write the results to a JSON file
-      json.dump(mc_results, open("bw_mc_results.json", "w"), indent=4)
+            # execute one Monte Carlo simulation per LCIA method
+            mc_results = {}
+            for method in lcia_methods:
+               mc_lca = bw.MonteCarloLCA(demand, method)
+               mc_results[str(method)] = [next(mc_lca) for _ in range(100)]
+
+            # write the results to a JSON file
+            json.dump(mc_results, open("bw_mc_results.json", "w"), indent=4)
+
+      .. tab-item:: Brightway25
+         :sync: bw25
+
+         .. code-block:: python
+
+            import bw2calc as bc
+            import json
+
+            # Brightway25 identifies activities by their id
+            demands = {"my_demand": {act.id: amount for act, amount in demand.items()}}
+            config = {"impact_categories": lcia_methods}
+
+            # initialize the Monte Carlo LCA
+            mc_lca = bc.MultiLCA(
+               demands=demands,
+               method_config=config,
+               data_objs=bd.get_multilca_data_objs(functional_units=demands, method_config=config),
+               calculation_config=bc.CalculationConfig(use_distributions=True)
+            )
+            mc_lca.lci()
+            mc_lca.lcia()
+
+            # execute the Monte Carlo simulation
+            mc_results = []
+            for _ in range(100):
+               next(mc_lca)
+               mc_results.append([float(mc_lca.scores[(method, "my_demand")]) for method in lcia_methods])
+
+            # write the results to a JSON file
+            json.dump(mc_results, open("bw_mc_results.json", "w"), indent=4)
+
+         Brightway25 no longer has a ``MonteCarloLCA`` class, because every LCA class can sample uncertain data. See the `Brightway25 cheat sheet <https://docs.brightway.dev/en/latest/content/cheatsheet/lca.html>`__ for more information.
 
    **3. MOCA's MonteCarloLCA**
 
-   With MOCA, the same workflow would look like this:
+   With MOCA, the same workflow would look like this, for both Brightway2 and Brightway25:
 
    .. code-block:: python
 

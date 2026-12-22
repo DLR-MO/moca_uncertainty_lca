@@ -7,7 +7,7 @@
 Code Examples
 =============
 
-This page provides a small set of concrete, copy-pasteable examples showing how to use MOCA's ``MonteCarloLCA`` in practice.
+This page provides a small set of concrete, copy-pasteable examples showing how to use MOCA's ``MonteCarloLCA`` in practice. The examples work with both Brightway2 and Brightway25. If you use Brightway2 and prefer ``import brightway2 as bw``, simply write ``bw`` instead of ``bd``.
 
 All examples assume that:
 
@@ -18,21 +18,21 @@ All examples assume that:
 --------------------------------------------------------------------
 
 Minimal example: serial Monte Carlo
-----------------------------------
+-----------------------------------
 
 This is the most basic example of how to run a Monte Carlo simulation with MOCA. It runs in serial and uses the default settings.
 
 .. code-block:: python
 
-    import brightway2 as bw
+    import bw2data as bd
     import moca_uncertainty_lca as moca
 
     def main():
 
-        bw.projects.set_current("your_project")  # change to your project
+        bd.projects.set_current("your_project")  # change to your project
 
         demand = {
-            bw.Database("your_database") # database of your demand activity
+            bd.Database("your_database") # database of your demand activity
             .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
         }
 
@@ -58,20 +58,20 @@ This is the most basic example of how to run a Monte Carlo simulation with MOCA.
 Basic parallel execution
 ------------------------
 
-To speed up larger Monte Carlo runs, enable parallel execution. By default, all available CPU cores (up to 60) are used. On shared machines or laptops, it is often useful to limit CPU usage explicitly using the ``num_cores`` option.
+To speed up larger Monte Carlo runs, enable parallel execution. By default, all available CPU cores (up to 60) are used. With Brightway25, MOCA additionally uses at most one core per 10 iterations, because starting a worker process takes longer than calculating a few iterations. On shared machines or laptops, it is often useful to limit CPU usage explicitly using the ``num_cores`` option.
 
 .. code-block:: python
 
 
-    import brightway2 as bw
+    import bw2data as bd
     import moca_uncertainty_lca as moca
 
     def main():
 
-        bw.projects.set_current("your_project")  # change to your project
+        bd.projects.set_current("your_project")  # change to your project
 
         demand = {
-            bw.Database("your_database") # database of your demand activity
+            bd.Database("your_database") # database of your demand activity
             .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
         }
 
@@ -79,7 +79,7 @@ To speed up larger Monte Carlo runs, enable parallel execution. By default, all 
             demand=demand,
             lcia_method_name="EF v3.1 no LT",
             run_parallel=True,  # this flag enables parallel execution
-            num_cores=4  # this is an optional parameter - by default up to 60 cores are used
+            num_cores=4  # this is an optional parameter - see above for the default
         )
 
         mc_lca.execute_monte_carlo(iterations=100)
@@ -89,6 +89,10 @@ To speed up larger Monte Carlo runs, enable parallel execution. By default, all 
 
     if __name__ == "__main__":
         main()
+
+.. tip::
+
+   More cores are not always faster. Every worker process needs some time to start and, with a database like ecoinvent, more than 0.5 GB of memory. With many cores, the speed of the memory can also become the limit. If you plan a large simulation on a computer with many cores, you can compare a few values for ``num_cores`` to see what is fastest on your hardware.
 
 --------------------------------------------------------------------
 
@@ -100,15 +104,15 @@ Before running a Monte Carlo simulation, it can be helpful to get an overview of
 .. code-block:: python
 
 
-    import brightway2 as bw
+    import bw2data as bd
     import moca_uncertainty_lca as moca
 
     def main():
 
-        bw.projects.set_current("your_project")  # change to your project
+        bd.projects.set_current("your_project")  # change to your project
 
         demand = {
-            bw.Database("your_database") # database of your demand activity
+            bd.Database("your_database") # database of your demand activity
             .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
         }
 
@@ -122,25 +126,35 @@ Before running a Monte Carlo simulation, it can be helpful to get an overview of
     if __name__ == "__main__":
         main()
 
-This will print a summary of the uncertainty information in your model, looking something like this:
+This will print a summary of the uncertainty information of the technosphere exchanges in your model, for all exchanges and separately for the foreground and background, looking something like this:
 
 .. code-block:: console
 
-    Total exchanges: x
-    Exchanges with uncertainty: x (x.x%)
+    Background databases: all databases with 'ecoinvent' in their name (default)
 
-    Uncertainty type distribution:
-        Type 4 (Uniform): x (x.x%)
+    All technosphere exchanges
+      Number of exchanges: x
+      Exchanges with uncertainty: x (x.xx%)
+      Uncertainty type distribution:
         Type 0 (Undefined): x (x.x%)
         Type 2 (Lognormal): x (x.x%)
-        Type 5 (Triangular): x (x.x%)
-        Type 3 (Normal): x (x.x%)
-
-    Foreground exchanges: x (x.x%)
-    Background exchanges: x (x.x%)
-
-    Foreground exchanges with uncertainty:
         Type 4 (Uniform): x (x.x%)
+
+    Foreground exchanges
+      ...
+
+    Background exchanges
+      ...
+
+By default, every database with 'ecoinvent' in its name counts as background and all other databases as foreground. If your background database is named differently, or you use other background databases, name them explicitly:
+
+.. code-block:: python
+
+    mc_lca = moca.MonteCarloLCA(
+        demand=demand,
+        lcia_method_name="EF v3.1 no LT",
+        background_databases=["my_ecoinvent_copy", "agribalyse"],
+    )
 
 To get more information on the different uncertainty distributions, please refer to the :ref:`faq`.
 
@@ -149,20 +163,20 @@ To get more information on the different uncertainty distributions, please refer
 Using explicit LCIA methods
 ---------------------------
 
-Instead of matching LCIA methods by name, you can pass explicit method tuples (like in standard Brightway2).
+Instead of matching LCIA methods by name, you can pass explicit method tuples (like in standard Brightway).
 
 .. code-block:: python
 
 
-    import brightway2 as bw
+    import bw2data as bd
     import moca_uncertainty_lca as moca
 
     def main():
 
-        bw.projects.set_current("your_project")  # change to your project
+        bd.projects.set_current("your_project")  # change to your project
 
         demand = {
-            bw.Database("your_database") # database of your demand activity
+            bd.Database("your_database") # database of your demand activity
             .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
         }
 
@@ -189,22 +203,22 @@ Instead of matching LCIA methods by name, you can pass explicit method tuples (l
 --------------------------------------------------------------------
 
 Custom output filenames
-----------------------
+-----------------------
 
 For larger studies or multiple runs, custom filenames and folders help keep results organised.
 
 .. code-block:: python
 
 
-    import brightway2 as bw
+    import bw2data as bd
     import moca_uncertainty_lca as moca
 
     def main():
 
-        bw.projects.set_current("your_project")  # change to your project
+        bd.projects.set_current("your_project")  # change to your project
 
         demand = {
-            bw.Database("your_database") # database of your demand activity
+            bd.Database("your_database") # database of your demand activity
             .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
         }
 
@@ -235,18 +249,18 @@ For larger studies or multiple runs, custom filenames and folders help keep resu
 Accessing results as a DataFrame
 --------------------------------
 
-Monte Carlo results can be returned as a Pandas DataFrame, which is useful for
-plotting or integration with the Activity Browser.
+Monte Carlo results can be returned as a Pandas DataFrame, which may be useful for
+plotting or further analysis.
 
 .. code-block:: python
 
 
-    import brightway2 as bw
+    import bw2data as bd
     import moca_uncertainty_lca as moca
 
     def main():
 
-        bw.projects.set_current("your_project")  # change to your project
+        bd.projects.set_current("your_project")  # change to your project
 
         method = (
             'EF v3.1 no LT',
@@ -255,7 +269,7 @@ plotting or integration with the Activity Browser.
         )
 
         demand = {
-            bw.Database("your_database") # database of your demand activity
+            bd.Database("your_database") # database of your demand activity
             .get("492e35473j74034b6c49b0240ff7800"): 1 # key of your demand activity
         }
 

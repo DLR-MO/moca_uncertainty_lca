@@ -11,7 +11,7 @@ This package offers:
 
 - Fast and parallelised Monte Carlo simulations for LCA
 - Easy integration with existing LCA workflows
-- Compatibility with `Brightway2 <https://docs.brightway.dev/en/legacy/index.html>`_ databases and methods
+- Support for both `Brightway2 <https://docs.brightway.dev/en/legacy/index.html>`_ and `Brightway25 <https://docs.brightway.dev/en/latest/>`_ (see :ref:`installation`)
 - Pre-processing to define default uncertainty distributions for LCA parameters
 
 .. grid:: 1 2 2 2
@@ -44,7 +44,7 @@ This package offers:
       :class-card: sd-shadow-md sd-rounded-md sd-bg-light
 
       Full API documentation.
-
+   
    .. card:: FAQ
       :link: faq
       :link-type: doc
@@ -52,19 +52,9 @@ This package offers:
 
       Frequently asked questions.
 
-   .. .. card:: Activity Browser
-   ..    :link: activity_browser
-   ..    :link-type: doc
-   ..    :class-card: sd-shadow-md sd-rounded-md sd-bg-light
+.. admonition:: New: MOCA for Brightway25 (beta)
 
-   ..    Explore activities and results interactively.
-
-.. admonition:: Coming Soon
-
-   Look forward to future updates that will include:
-
-   - Post-processing tools for analysing and visualising results
-   - Integration with the `Activity Browser <https://github.com/LCA-ActivityBrowser/activity-browser>`_ for an even more user-friendly experience
+   MOCA 2.0 brings support for Brightway25 and is now available as a beta version. New features will be developed for this version, while MOCA 1.x remains available for Brightway2. See :ref:`installation` to get started.
 
 .. note::
    This documentation is a work in progress. Contributions and feedback are welcome!
@@ -78,4 +68,3 @@ This package offers:
    examples
    api_reference
    faq
-   .. activity_browser
