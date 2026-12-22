@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Maria Höller, German Aerospace Center (DLR)
 #
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: BSD-3-Clause
 
 # if the user has changed the environment variable BRIGHTWAY2_DIR, bw2data prints 
 # a message on import; silence it in worker processes to avoid multiple reprints
