@@ -1,9 +1,9 @@
 cff-version: 1.2.0
 title: "MOCA - Uncertainty Quantification for Life Cycle Assessment"
 version: 1.1.0
-license: "GPL-3.0-or-later"
+license: "BSD-3-Clause"
 type: software
-abstract: "MOCA is a Python package to perform efficient and parallelised uncertainty quantification for Life Cycle Assessment (LCA). It is built to work with the Brightway2 framework and includes a class for high-speed Monte Carlo Simulation."
+abstract: "MOCA is a Python package to perform efficient and parallelised uncertainty quantification for Life Cycle Assessment (LCA). It is built to work with the Brightway framework and includes a class for high-speed Monte Carlo Simulation."
 message: "If you use this software, please cite it as below."
 authors:
   - given-names: Maria
@@ -15,5 +15,5 @@ keywords:
   - life cycle assessment
   - uncertainty quantification
   - monte carlo
-  - brightway2
+  - brightway
   - lca

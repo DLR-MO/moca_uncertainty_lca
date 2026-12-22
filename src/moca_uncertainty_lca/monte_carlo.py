@@ -1,13 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Maria Höller, German Aerospace Center (DLR)
 #
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: BSD-3-Clause
 
 # import brightway
-import brightway2 as bw
+import bw2calc as bc
+import bw2data as bd
 
 # import standard python libraries
 import numpy as np
 import numpy.typing as npt
+from scipy import sparse
 import pandas as pd
 import json
 import os
@@ -37,6 +39,25 @@ def silence_logger(logger_name, level=logging.WARNING):
         logger.setLevel(old_level)
 
 
+@contextmanager
+def single_threaded_workers():
+    """
+    Let worker processes started within this context use only one solver thread each. By default, the MKL library behind
+    Brightway25's PARDISO solver starts about one thread per core in every worker, so that the workers slow each other
+    down. The libraries read these variables when they are loaded, so they must be set before the workers are started.
+    Variables that the user has already set are left unchanged.
+    """
+
+    names = ["MKL_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"]
+    added = [name for name in names if name not in os.environ]
+    os.environ.update({name: "1" for name in added})
+    try:
+        yield
+    finally:
+        for name in added:
+            os.environ.pop(name, None)
+
+
 def has_normal_sign_mismatch(params):
     """
     Whether the mean ('loc') of a normal distribution has a different sign than its amount, i.e. a positive mean for a
@@ -45,6 +66,96 @@ def has_normal_sign_mismatch(params):
     """
 
     return np.where(params['negative'], params['loc'] > 0, params['loc'] < 0)
+
+
+# structure of the parameter arrays ('tech_params', 'bio_params', 'cf_params'), modelled after the parameter arrays of
+# Brightway2: matrix indices, exchange type, deterministic amount and the uncertainty fields of stats_arrays
+PARAMS_DTYPE = [
+    ("row", np.int64),
+    ("col", np.int64),
+    ("type", np.uint8),
+    ("flip", bool),
+    ("amount", np.float64),
+    ("uncertainty_type", np.uint8),
+    ("loc", np.float64),
+    ("scale", np.float64),
+    ("shape", np.float64),
+    ("minimum", np.float64),
+    ("maximum", np.float64),
+    ("negative", bool),
+]
+
+
+def params_from_mapped_matrix(mapped_matrix, exchange_type=None):
+    """
+    Build a parameter array (see 'PARAMS_DTYPE') from a Brightway25 'MappedMatrix', i.e. the equivalent of the
+    'tech_params', 'bio_params' and 'cf_params' arrays of Brightway2, which no longer exist in Brightway25.
+
+    Amounts are given as stored in the database (e.g. positive for technosphere inputs); 'flip' marks the elements
+    that are inserted into the matrix with a negative sign.
+
+    Parameters
+    ----------
+        mapped_matrix : matrix_utils.MappedMatrix
+            Mapped matrix of the LCA object, e.g. 'technosphere_mm', 'biosphere_mm' or 'characterization_mm'.
+        exchange_type : int, optional
+            Exchange type stored in the 'type' field (0: production, 1: technosphere, 2: biosphere).
+            Default is None, which derives it from 'flip': 1 for flipped elements, otherwise 0.
+    """
+
+    uncertainty_fields = ["uncertainty_type", "loc", "scale", "shape", "minimum", "maximum", "negative"]
+
+    arrays = []
+    for group in mapped_matrix.groups:
+        if group.empty:
+            continue
+        if not group.vector or group.is_interface() or group.has_rescale:
+            raise NotImplementedError(
+                f"Resource group '{group.label}' contains arrays, interfaces or rescaling, which MOCA does not support."
+            )
+
+        # all values are masked like the matrix, i.e. elements that are not part of the matrix are left out
+        amount = group.apply_masks(group.get_resource_by_suffix("data"))
+        flip = group.flip if group.has_flip else np.zeros(len(amount), dtype=bool)
+
+        params = np.zeros(len(amount), dtype=PARAMS_DTYPE)
+        params["row"] = group.row_masked
+        params["col"] = group.col_masked
+        params["flip"] = flip
+        params["type"] = np.where(flip, 1, 0) if exchange_type is None else exchange_type
+        params["amount"] = amount
+
+        if group.has_distributions:
+            distributions = group.apply_masks(group.get_resource_by_suffix("distributions"))
+            for field in uncertainty_fields:
+                params[field] = distributions[field]
+        else:
+            params["uncertainty_type"] = 0
+            params["loc"] = amount
+            for field in ["scale", "shape", "minimum", "maximum"]:
+                params[field] = np.nan
+
+        # 'negative' is the sign of the amount, as in Brightway2. Brightway25 only sets it for lognormal-type
+        # distributions and otherwise keeps the stored value, which breaks the sign constraints on the bounds
+        # (e.g. a minimum of 0 for a normal distribution with a negative amount, which can never be sampled)
+        params["negative"] = amount < 0
+
+        arrays.append(params)
+
+    if not arrays:
+        return np.zeros(0, dtype=PARAMS_DTYPE)
+    return np.hstack(arrays)
+
+
+def matrix_from_params(params, vector, shape):
+    """
+    Build a sparse matrix from a parameter array and a vector of values (one value per parameter), the equivalent of
+    Brightway2's 'rebuild_*_matrix' methods. Flipped elements are inserted with a negative sign and duplicate elements
+    are summed.
+    """
+
+    data = np.where(params["flip"], -vector, vector)
+    return sparse.coo_matrix((data, (params["row"], params["col"])), shape=shape).tocsr()
 
 
 class MocaMCRandomNumberGenerator(MCRandomNumberGenerator):
@@ -111,7 +222,9 @@ class MocaMCRandomNumberGenerator(MCRandomNumberGenerator):
         params['minimum'][fix_minimum] = 0.0
 
 
-class MonteCarloLCA(bw.LCA):
+# 'IterativeLCA' factorizes the technosphere matrix only once and uses this factorization to check the (much faster)
+# iterative solutions of all later Monte Carlo iterations; it solves directly if an iterative solution is not accurate
+class MonteCarloLCA(bc.IterativeLCA):
 
     def __init__(
         self,
@@ -140,7 +253,9 @@ class MonteCarloLCA(bw.LCA):
             run_parallel : bool, optional
                 Whether to run the Monte Carlo simulation in parallel. Default is True.
             num_cores : int, optional
-                Number of CPU cores to use for parallel processing. Default is None, which results in the use of all available cores up to a maximum of 60.
+                Number of CPU cores to use for parallel processing. Default is None, which uses all available cores
+                (up to a maximum of 60), but at most one core per 10 iterations, because starting a worker process
+                takes longer than a few iterations. If this leaves only one core, the simulation runs serially.
             background_databases : str or list of str, optional
                 Name(s) of the databases that count as background. All other databases count as foreground.
                 Default is None, which treats every database with 'ecoinvent' in its name as background.
@@ -151,7 +266,9 @@ class MonteCarloLCA(bw.LCA):
         """
 
         # initialize the parent LCA class
-        super().__init__(demand, seed=seed)
+        # (Brightway25 has no 'seed' argument anymore; MOCA draws its own random numbers using 'self.seed')
+        super().__init__(demand)
+        self.seed = seed
 
         self.iterations = iterations
         self.run_parallel = run_parallel
@@ -165,7 +282,7 @@ class MonteCarloLCA(bw.LCA):
         self.demand_act = list(demand.keys())[0]
         self.iterations = iterations
 
-        self.brightway_project = bw.projects.current
+        self.brightway_project = bd.projects.current
 
         # using more than 60 cores or more than exist does not work
         max_cores = min(cpu_count(), 60)
@@ -173,18 +290,20 @@ class MonteCarloLCA(bw.LCA):
         self.num_cores = (
             min(num_cores, max_cores) if num_cores is not None else max_cores
         )
+        # whether the number of cores was set by the user (otherwise it is limited by the number of iterations)
+        self.num_cores_given = num_cores is not None
 
         # databases that count as background (None = every database with 'ecoinvent' in its name)
         if isinstance(background_databases, str):
             background_databases = [background_databases]
         if background_databases is not None:
             unknown_databases = [
-                db for db in background_databases if db not in bw.databases
+                db for db in background_databases if db not in bd.databases
             ]
             if unknown_databases:
                 raise ValueError(
                     f"Background database(s) {unknown_databases} not found in project '{self.brightway_project}'. "
-                    f"Available databases: {list(bw.databases)}"
+                    f"Available databases: {list(bd.databases)}"
                 )
             background_databases = set(background_databases)
         self.background_databases = background_databases
@@ -202,6 +321,87 @@ class MonteCarloLCA(bw.LCA):
             else:
                 raise ValueError("'lcia_methods' must be a tuple or a list of tuples.")
             self.key_list = get_key_list(self.lcia_methods)
+
+    # Brightway25 compatibility: Brightway25 builds the matrices from datapackages and no longer provides the parameter
+    # arrays ('tech_params', 'bio_params', 'cf_params') and the 'rebuild_*_matrix' methods of Brightway2, which MOCA
+    # uses to insert its own random numbers. The parameter arrays are re-created here and the matrices are rebuilt with
+    # 'matrix_from_params()', so that all random numbers are drawn at once (rather than with Brightway's 'next()' in
+    # every iteration).
+
+    def load_lci_data(self, nonsquare_ok=False):
+        """Load the technosphere and biosphere matrices and create 'tech_params' and 'bio_params'."""
+
+        super().load_lci_data(nonsquare_ok=nonsquare_ok)
+        self.tech_params = params_from_mapped_matrix(self.technosphere_mm)
+        self.bio_params = params_from_mapped_matrix(self.biosphere_mm, exchange_type=2)
+
+        # the characterization matrices depend on the biosphere rows, so previously loaded LCIA data is no longer valid
+        self._lcia_cache = {}
+
+    def load_lcia_data(self, data_objs=None):
+        """Load the characterization matrix and create 'cf_params'."""
+
+        super().load_lcia_data(data_objs)
+        self.cf_params = params_from_mapped_matrix(self.characterization_mm)
+
+    def switch_method(self, method):
+        """
+        Switch the LCIA method. The characterization data of each method is loaded only once after 'load_lci_data()'
+        and reused afterwards, because Brightway25 reads the method from disk on every switch, which would otherwise
+        take most of the time of a Monte Carlo iteration.
+        """
+
+        cache = getattr(self, "_lcia_cache", None)
+        if cache is not None and method in cache:
+            self.method = method
+            self.characterization_mm, self.characterization_matrix, self.cf_params = cache[method]
+            return
+
+        super().switch_method(method)
+        if cache is not None:
+            cache[method] = (self.characterization_mm, self.characterization_matrix, self.cf_params)
+
+    def _reload_packages(self):
+        """
+        Reload the datapackages from disk after the database has been changed. Brightway25 reads the datapackages only
+        once when the LCA object is created, so without this, the object would keep using the old data.
+        """
+
+        _, self.packages, _ = bd.prepare_lca_inputs(demand=self.demand, method=self.method)
+        self._lcia_cache = {}
+
+    def __getstate__(self):
+        """Leave out the dictionary manager when the object is pickled for the worker processes of the parallel
+        Monte Carlo simulation: bw2calc's DictionaryManager cannot be unpickled (infinite recursion), and the workers
+        rebuild the dictionaries anyway when they load the LCI data."""
+
+        state = super().__getstate__()
+        state.pop("dicts", None)
+        return state
+
+    def __setstate__(self, state):
+        from bw2calc.dictionary_manager import DictionaryManager
+
+        self.__dict__.update(state)
+        self.dicts = DictionaryManager()
+
+    def _activity_databases(self):
+        """Dictionary from the ids of the activities in the technosphere matrix to the names of their databases."""
+
+        # Brightway25 identifies activities in the matrices by integer ids instead of (database, code) keys
+        # (cached, because the activities do not change between calls)
+        if getattr(self, "_activity_database_cache", None) is None:
+            from bw2data.backends import ActivityDataset
+
+            ids = list(self.dicts.activity.keys())
+            self._activity_database_cache = {}
+            # query in chunks, because SQLite limits the number of variables per query
+            for start in range(0, len(ids), 10000):
+                query = ActivityDataset.select(ActivityDataset.id, ActivityDataset.database).where(
+                    ActivityDataset.id << ids[start : start + 10000]
+                )
+                self._activity_database_cache.update({node_id: database for node_id, database in query.tuples()})
+        return self._activity_database_cache
 
     @property
     def mc_results(self):
@@ -368,8 +568,8 @@ class MonteCarloLCA(bw.LCA):
         
         # validate the characterization factors for each LCIA method
         for method in self.lcia_methods:
+            # ('switch_method()' loads the LCIA data; loading it again is not possible with the cached LCIA data)
             self.switch_method(method)
-            self.load_lcia_data()
             validate(self.cf_params)
               
         print("Characterisation factors have been validated successfully.")
@@ -384,18 +584,20 @@ class MonteCarloLCA(bw.LCA):
             assert hasattr(
                 self, "random_tech"
             ), "Random numbers for technosphere matrix not found. Please run 'mc_lci_preparation()' first."
-            self.rebuild_technosphere_matrix(self.random_tech[:, slice_index])
+            vector = self.random_tech[:, slice_index]
         else:
-            self.rebuild_technosphere_matrix(self.tech_params['amount'])
+            vector = self.tech_params['amount']
+        self.technosphere_matrix = matrix_from_params(self.tech_params, vector, self.technosphere_matrix.shape)
 
         # if biosphere uncertainty is included, rebuild biosphere matrix with random values
         if self.include_biosphere:
             assert hasattr(
                 self, "random_bio"
             ), "Random numbers for biosphere matrix not found. Please run 'mc_lci_preparation()' first."
-            self.rebuild_biosphere_matrix(self.random_bio[:, slice_index])
+            vector = self.random_bio[:, slice_index]
         else:
-            self.rebuild_biosphere_matrix(self.bio_params['amount'])
+            vector = self.bio_params['amount']
+        self.biosphere_matrix = matrix_from_params(self.bio_params, vector, self.biosphere_matrix.shape)
 
         # perform the LCI
         self.lci_calculation()
@@ -405,17 +607,17 @@ class MonteCarloLCA(bw.LCA):
         Function to perform the LCIA for one Monte Carlo iteration. This includes loading LCIA data, generating random numbers for the characterization matrix, rebuilding it, and performing the LCIA calculation.
         """
 
-        # load LCIA data
-        self.load_lcia_data()
+        # the LCIA data is loaded by 'switch_method()' before this is called (and cached for every LCIA method)
 
         # if characterisation factor uncertainty is included, generate random numbers for characterization matrix and rebuild it
         if self.include_cfs:
             # create the random number generator only once per LCIA method, so that each iteration gets new random numbers
             if self.method not in self.cf_rngs:
                 self.cf_rngs[self.method] = MCRandomNumberGenerator(self.cf_params, seed=self.cf_seeds[self.method])
-            self.rebuild_characterization_matrix(self.cf_rngs[self.method].next())
+            vector = self.cf_rngs[self.method].next()
         else:
-            self.rebuild_characterization_matrix(self.cf_params['amount'])
+            vector = self.cf_params['amount']
+        self.characterization_matrix = matrix_from_params(self.cf_params, vector, self.characterization_matrix.shape)
 
         # perform the LCIA
         self.lcia_calculation()
@@ -522,6 +724,15 @@ class MonteCarloLCA(bw.LCA):
         # make sure that we do not create more workers than iterations
         num_workers = min(self.num_cores, iterations)
 
+        # unless the number of cores was given, use at most one core per 10 iterations, because starting a worker
+        # takes longer than a few iterations; with only one core left, a serial simulation is faster
+        if not self.num_cores_given:
+            num_workers = min(num_workers, iterations // 10)
+            if num_workers <= 1:
+                print(f"Running serially, because {iterations} iterations are too few for parallel processing.")
+                self.execute_serial_monte_carlo(iterations)
+                return
+
         # split the iterations across multiple workers
         iterations_per_worker = self._split_iterations(iterations, num_workers)
 
@@ -549,7 +760,7 @@ class MonteCarloLCA(bw.LCA):
             total=iterations, desc=f"Current progress", file=sys.stderr, mininterval=0.1
         ) as pbar:
 
-            with Pool(num_workers) as pool:
+            with single_threaded_workers(), Pool(num_workers) as pool:
 
                 # start the worker processes
                 pool_result = pool.map_async(self.monte_carlo_worker, args)
@@ -600,7 +811,7 @@ class MonteCarloLCA(bw.LCA):
 
         # re-initialize the project and Brightway infrastructure within the worker
         # this is needed for the parallelisation because Brightway is not thread-safe
-        bw.projects.set_current(self.brightway_project)
+        bd.projects.set_current(self.brightway_project)
 
         # each worker will perform a subset of the iterations
         worker_mc_results = {key: [] for key in self.key_list}
@@ -688,7 +899,7 @@ class MonteCarloLCA(bw.LCA):
     def get_results_dataframe(self, method=None):
         """
         Return Monte Carlo results as a Pandas DataFrame.
-        Useful for integration with Activity Browser.
+        Useful for plotting or further analysis.
 
         Rows correspond to Monte Carlo iterations.
         Columns correspond to LCIA methods (impact categories).
@@ -731,7 +942,7 @@ class MonteCarloLCA(bw.LCA):
         self.load_lci_data()
 
         all_activities = [
-            bw.Database(key[0]).get(key[1]) for key in self.activity_dict.keys()
+            bd.get_activity(node_id) for node_id in self.dicts.activity.keys()
         ]
 
         # Collect all technosphere exchanges for all activities
@@ -822,7 +1033,9 @@ class MonteCarloLCA(bw.LCA):
         # rebuild the processed arrays of the changed databases, so that this and other LCA objects use the new data
         # ('exc.save()' only updates the SQLite database in the backend whereas the LCA object uses the processed arrays as "copies" of the data in the frontend;
         # otherwise the arrays are only rebuilt when a new LCA object is created)
-        bw.databases.clean()
+        bd.databases.clean()
+        # Brightway25 LCA objects keep the datapackages in memory, so they have to be reloaded from disk as well
+        self._reload_packages()
 
         print(f'Set default uncertainty in {time.time() - start_time:.2f} seconds.')
     
@@ -850,7 +1063,9 @@ class MonteCarloLCA(bw.LCA):
         # rebuild the processed arrays of the changed databases, so that this and other LCA objects use the new data
         # ('exc.save()' only updates the SQLite database in the backend whereas the LCA object uses the processed arrays as "copies" of the data in the frontend;
         # otherwise the arrays are only rebuilt when a new LCA object is created)
-        bw.databases.clean()
+        bd.databases.clean()
+        # Brightway25 LCA objects keep the datapackages in memory, so they have to be reloaded from disk as well
+        self._reload_packages()
 
     def exchange_list_to_excel(self, filename=None, identifier='name', folder_path=None, foreground_only=False):
         """
@@ -926,9 +1141,10 @@ class MonteCarloLCA(bw.LCA):
         """
 
         # lookup table: column index -> True if the activity is in a foreground database
-        is_foreground_col = np.zeros(len(self.activity_dict), dtype=bool)
-        for (database, _code), col in self.activity_dict.items():
-            is_foreground_col[col] = not self._is_background_database(database)
+        is_foreground_col = np.zeros(len(self.dicts.activity), dtype=bool)
+        activity_databases = self._activity_databases()
+        for node_id, col in self.dicts.activity.items():
+            is_foreground_col[col] = not self._is_background_database(activity_databases[node_id])
 
         return is_foreground_col[params["col"]]
 
@@ -1062,10 +1278,11 @@ class MonteCarloLCA(bw.LCA):
         distribution_names = {d.id: d.description for d in uncertainty_choices}
         exchange_types = {0: "production", 1: "technosphere", 2: "biosphere", 3: "substitution"}
 
-        # reverse lookups: matrix index -> activity, product or biosphere flow key
-        reverse_activity_dict = {v: k for k, v in self.activity_dict.items()}
-        reverse_product_dict = {v: k for k, v in self.product_dict.items()}
-        reverse_biosphere_dict = {v: k for k, v in self.biosphere_dict.items()}
+        # reverse lookups: matrix index -> activity, product or biosphere flow id
+        reverse_activity_dict = {v: k for k, v in self.dicts.activity.items()}
+        reverse_product_dict = {v: k for k, v in self.dicts.product.items()}
+        reverse_biosphere_dict = {v: k for k, v in self.dicts.biosphere.items()}
+        activity_databases = self._activity_databases()
 
         names = {}
 
@@ -1073,7 +1290,7 @@ class MonteCarloLCA(bw.LCA):
             # cached, because the same activities and flows appear in many exchanges
             if key not in names:
                 try:
-                    names[key] = bw.get_activity(key)["name"]
+                    names[key] = bd.get_activity(key)["name"]
                 except Exception:
                     names[key] = str(key)
             return names[key]
@@ -1151,7 +1368,7 @@ class MonteCarloLCA(bw.LCA):
                     ax.axvline(param["maximum"], color="k", linestyle=":", label=f"Maximum: {param['maximum']:.3g}")
 
                 # the exchange lives in the database of its output (consuming) activity
-                database = output_key[0] if output_key is not None else "unknown"
+                database = activity_databases.get(output_key, "unknown")
                 exchange_type = exchange_types.get(int(param["type"]), "unknown")
                 ax.set_title(
                     f"{input_name[:70]} → {output_name[:70]}\n"
@@ -1221,10 +1438,10 @@ def exchange_to_dict(exc):
     data = exc._data
 
     exc_dict = {
-        "Input": bw.Database(input_key[0]).get(input_key[1])["name"],
+        "Input": bd.Database(input_key[0]).get(input_key[1])["name"],
         "Input Database": input_key[0],
         "Input Code": input_key[1],
-        "Output": bw.Database(output_key[0]).get(output_key[1])["name"],
+        "Output": bd.Database(output_key[0]).get(output_key[1])["name"],
         "Output Database": output_key[0],
         "Output Code": output_key[1],
         "Amount": data.get("amount"),
@@ -1249,7 +1466,8 @@ def get_lcia_methods(lcia_method_name, get_keys=False):
     Parameters
     ----------
         lcia_method_name : str
-            Name of the LCIA method (e.g., 'EF v3.1 no LT').
+            Name of the LCIA method, i.e. the first element of the method tuples (e.g., 'EF v3.1 no LT').
+            Only methods whose name matches exactly are used.
 
     Returns
     -------
@@ -1259,7 +1477,18 @@ def get_lcia_methods(lcia_method_name, get_keys=False):
             List of keys for the LCIA methods.
     """
 
-    lcia_methods = [method for method in bw.methods if lcia_method_name in str(method)]
+    # exact match of the method name: a substring match would also select other methods, e.g. 'EF v3.1' would select
+    # 'EF v3.1 no LT', 'EF v3.1 EN15804' and (in newer ecoinvent releases) 'EN15804+A2 - Core impact categories and
+    # indicators', whose impact categories contain 'EF v3.1'
+    lcia_methods = [method for method in bd.methods if method[0] == lcia_method_name]
+
+    if not lcia_methods:
+        similar = sorted({method[0] for method in bd.methods if lcia_method_name.lower() in str(method).lower()})
+        raise ValueError(
+            f"No LCIA methods named '{lcia_method_name}' found in project '{bd.projects.current}'. "
+            f"Methods with a similar name: {similar}"
+        )
+
     key_list = get_key_list(lcia_methods)
 
     return lcia_methods, key_list
@@ -1285,10 +1514,22 @@ def get_key_list(lcia_methods):
     for method in lcia_methods:
         impact_cat = str(method[1])
         try:
-            impact_unit = str(bw.methods[method]["unit"])
+            impact_unit = str(bd.methods[method]["unit"])
         except:
-            raise KeyError(f"'{method[1]}' or its unit '{method[2]}' is not found in brightway2 database '{method[0]}'.")
+            raise KeyError(f"LCIA method {method} or its unit is not found in Brightway project '{bd.projects.current}'.")
         key_list.append(impact_cat + " [" + impact_unit + "]")
+
+    # the keys must be unique, otherwise the results of different methods end up in the same list:
+    # methods of different LCIA methods with the same impact category get the method name as prefix
+    duplicates = {key for key in key_list if key_list.count(key) > 1}
+    key_list = [
+        f"{method[0]}: {key}" if key in duplicates else key
+        for method, key in zip(lcia_methods, key_list)
+    ]
+
+    duplicates = sorted({key for key in key_list if key_list.count(key) > 1})
+    if duplicates:
+        raise ValueError(f"The LCIA methods cannot be told apart by name and unit: {duplicates}. Please pass each method only once.")
 
     return key_list
 

@@ -1,0 +1,10 @@
+/*
+SPDX-FileCopyrightText: 2026 Maria Höller, German Aerospace Center (DLR)
+
+SPDX-License-Identifier: BSD-3-Clause
+*/
+
+/* slightly smaller page titles (theme default: 2.625rem), so that the title of the start page fits in one line */
+html {
+  --pst-font-size-h1: 2.4rem;
+}

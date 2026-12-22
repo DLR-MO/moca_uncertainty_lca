@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Maria Höller, German Aerospace Center (DLR)
 #
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: BSD-3-Clause
 
 # Configuration file for the Sphinx documentation builder.
 #
@@ -35,9 +35,7 @@ release = "1.1.0"
 extensions = [
     "sphinx.ext.autodoc",  # Include docstring documentation for API
     "sphinx.ext.napoleon",  # Include NumPy docstring style
-    "sphinx_tabs.tabs",  # .. tabs:: environment
-    "sphinx_panels",  # Allows the "cards" on the first page
-    "sphinx_design",  # Modern design elements
+    "sphinx_design",  # Cards, dropdowns and tabs
     "sphinx_copybutton",  # Add "copy" buttons to code blocks
 ]
 
@@ -83,14 +81,12 @@ html_theme_options = {
     ],
 }
 
-panels_add_bootstrap_css = False
-
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
 # so a file named "default.css" will overwrite the builtin "default.css".
 html_static_path = ["_static"]
 
-# html_css_files = ['css/custom.css']
+html_css_files = ["css/custom.css"]
 pygments_style = "sphinx"
 
 html_favicon = "_static/logo_moca_transparent.png"

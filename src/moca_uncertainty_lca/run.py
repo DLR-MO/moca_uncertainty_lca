@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Maria Höller, German Aerospace Center (DLR)
 #
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: BSD-3-Clause
 
 import argparse
 import pickle
@@ -9,7 +9,7 @@ import sys
 
 from multiprocessing import cpu_count
 
-import brightway2 as bw
+import bw2data as bd
 
 from .monte_carlo import MonteCarloLCA
 
@@ -31,7 +31,7 @@ def main():
         help="Number of Monte Carlo iterations.",
     )
     parser.add_argument(
-        "--bw_project", type=str, required=True, help="Brightway2 project name."
+        "--bw_project", type=str, required=True, help="Brightway project name."
     )
     parser.add_argument(
         "--demand", type=str, required=True, help="JSON-encoded demand dictionary."
@@ -62,7 +62,7 @@ def main():
     args = parser.parse_args()
 
     # set up Brightway within the subprocess
-    bw.projects.set_current(args.bw_project)
+    bd.projects.set_current(args.bw_project)
 
     try:
         # the demand list looks like: ["<database_name>", "<activity_key>"]
@@ -73,7 +73,7 @@ def main():
         sys.exit(2)
 
     # build the demand dictionary for the Monte Carlo LCA
-    demand = {bw.Database(demand_list[0]).get(demand_list[1]): 1}
+    demand = {bd.Database(demand_list[0]).get(demand_list[1]): 1}
 
     # convert LCIA methods to tuples
     lcia_methods = [tuple(method) for method in lcia_methods_list]

@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Maria Höller, German Aerospace Center (DLR)
 
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: BSD-3-Clause
 
 [build-system]
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -14,5 +14,28 @@ authors = [
     { name = "Maria Höller", email = "maria.hoeller@dlr.de" }
 ]
 readme = "README.md"
-license = { file = "LICENSE.txt" }
-requires-python = ">=3.10"
+license = "BSD-3-Clause"
+license-files = ["LICENSE.txt"]
+requires-python = ">=3.11"
+dependencies = [
+    "brightway25",
+    "bw2calc>=4.2",
+    "matplotlib",
+    # pypardiso is a fast solver, but it needs the package mkl, which is only available for
+    # 64-bit Intel/AMD processors on Windows and Linux ('win32' also covers 64-bit Windows,
+    # 'AMD64' and 'x86_64' also cover Intel processors).
+    # Not installed on: all Macs, Windows/Linux computers with ARM processors (e.g. Snapdragon
+    # laptops) and 32-bit systems. MOCA also works there, but simulations will be slower.
+    "pypardiso; (sys_platform == 'win32' and platform_machine == 'AMD64') or (sys_platform == 'linux' and platform_machine == 'x86_64')",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+# only needed to build the documentation, not installed for regular users
+# install with: pip install -e ".[docs]"
+docs = [
+    "pydata-sphinx-theme",
+    "sphinx",
+    "sphinx-copybutton",
+    "sphinx-design",
+]
