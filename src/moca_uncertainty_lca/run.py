@@ -31,7 +31,7 @@ def main():
         help="Number of Monte Carlo iterations.",
     )
     parser.add_argument(
-        "--bw_project", type=str, required=True, help="Brightway2 project name."
+        "--bw_project", type=str, required=True, help="Brightway project name."
     )
     parser.add_argument(
         "--demand", type=str, required=True, help="JSON-encoded demand dictionary."
